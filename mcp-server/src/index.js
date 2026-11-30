@@ -86,6 +86,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { Validator } from "@cfworker/json-schema";
 import { OAuthProvider, getOAuthApi } from "@cloudflare/workers-oauth-provider";
 import { neon, Pool } from "./postgres.ts";
+import { admitDocSkillPush } from "./web-push-doc-skill.ts";
 import { scheduledPushOutbox } from "./web-push-outbox.ts";
 import { scheduledSubjectWatches } from "./subject-watch-scheduler.ts";
 import { mcpApiHandler, dispatch, callTool } from "./mcp.js";
@@ -791,6 +792,16 @@ export class DealWatchSettings extends WorkerEntrypoint {
       if (error instanceof ToolError) return { ok: false, error: error.payload.error };
       throw error;
     }
+  }
+}
+
+// The bound Engine Worker supplies the owner of the committed event.
+export class DocSkillPush extends WorkerEntrypoint {
+  async deliver(event) {
+    const client = {
+      query: async (text, values) => ({ rows: await neon(this.env.DATABASE_URL_WRITER).query(text, values) }),
+    };
+    return admitDocSkillPush(client, event);
   }
 }
 
