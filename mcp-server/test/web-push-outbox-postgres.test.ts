@@ -382,7 +382,7 @@ test("durable outbox lifecycle and concurrent consumers on real PostgreSQL", asy
         const admission = await admit(event);
         assert.equal(admission.ok, true);
         assert.equal(admission.admitted, 1);
-        assert.deepEqual(await admit(event), { ...admission, admitted: 0 });
+        assert.deepEqual(await admit(event), { ...admission, admitted: 0, replayed: true });
         const rows = await c.query(
           `select recipient_actor,deep_link,ops.notification.reason,severity,target_kind,target_id,target_ref,installation_id,
                   ops.notification_visible(notification_id) as visible
@@ -430,6 +430,34 @@ test("durable outbox lifecycle and concurrent consumers on real PostgreSQL", asy
       );
     });
 
+    await t.test("Doc event replay after subscription rotation adds no outbox rows", async () => {
+      await c.query("begin");
+      try {
+        const event = { ...questionEvent, event_key: randomUUID() };
+        const setGeneration = (generation: number) =>
+          c.query("update ops.web_push_subscription set generation=$1 where installation_id=$2", [
+            generation,
+            installation,
+          ]);
+        await setGeneration(1);
+        const admission = await admit(event);
+        assert.equal(admission.admitted, 1);
+
+        await setGeneration(2);
+        const replay = await admit(event);
+        assert.equal(replay.admitted, 0);
+        assert.equal(replay.replayed, true);
+        assert.equal(replay.notification_id, admission.notification_id);
+        const { rows } = await c.query<{ generation: number }>(
+          "select generation from ops.web_push_outbox where notification_id=$1",
+          [admission.notification_id],
+        );
+        assert.deepEqual(rows, [{ generation: 1 }]);
+      } finally {
+        await c.query("rollback");
+      }
+    });
+
     await t.test("Doc preflight rechecks owner, device preference, quiet hours and subscription", async () => {
       for (const [change, expected, reason] of [
         ["update ops.notification_preference set device_opt_in=false", "held", "preference_off"],
@@ -451,7 +479,7 @@ test("durable outbox lifecycle and concurrent consumers on real PostgreSQL", asy
           "cancelled",
           "subscription_unavailable",
         ],
-      ]) {
+      ] as const) {
         await c.query("truncate ops.web_push_attempt,ops.web_push_outbox,ops.web_push_circuit");
         await c.query(`update actor set active=true; update ops.web_push_session set closed=false where session_hash=repeat('a',64);
           update ops.notification_preference set device_opt_in=true,quiet_hours_start=null,quiet_hours_end=null`);

@@ -22,6 +22,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 import { closedCallable } from "./closed-callable.ts";
 import { bearerCredential } from "./bearer.ts";
+import { isKnownPartner, PARTNER_SLUGS } from "./partner-slugs.ts";
+
+export { isKnownPartner };
 
 /** Google identities permitted to be issued a token. Everything else is refused. */
 export const ALLOW_LIST = Object.freeze({
@@ -32,7 +35,6 @@ export const ALLOW_LIST = Object.freeze({
 /** The only actor slugs this Worker will ever hand to a verb. */
 const DISPLAY = Object.freeze({ joe: "Joe", dell: "Dell", codex: "Codex", claude: "Claude", grok: "Grok",
   "joe-local": "Joe (local)", "dell-local": "Dell (local)" });
-const PARTNER_SLUGS = new Set(["joe", "dell"]);
 const SERVER_MACHINE_IDENTITIES = Object.freeze({
   "smoke-probe": { marker: "probe", via: "probe-token" },
   "codex-reviewer": { marker: "review", via: "review-token" },
@@ -148,11 +150,6 @@ export function verifiedAgentSlugForClient(clientId, attributedSlug, rawBindings
 
 export function isKnownActor(slug) {
   return typeof slug === "string" && Object.prototype.hasOwnProperty.call(DISPLAY, slug);
-}
-
-/** A CARR partner identity, as opposed to a runtime agent identity. */
-export function isKnownPartner(slug) {
-  return typeof slug === "string" && PARTNER_SLUGS.has(slug);
 }
 
 /** Verified Google email → actor slug, or null (refusal). Case/space tolerant. */

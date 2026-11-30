@@ -1,0 +1,12 @@
+{
+  "worker": [
+    "src/partner-slugs.ts",
+    "src/web-push-doc-skill.ts"
+  ],
+  "node": [
+    "test/web-push-doc-skill.test.ts"
+  ],
+  "entry": [
+    "test/web-push-doc-skill.test.ts"
+  ]
+}

@@ -69,6 +69,7 @@ begin
       is distinct from (p_kind,p_target_id::text,p_deep_link,p_reason) then
       raise exception using errcode='22023',message='doc_skill_push_event_conflict';
     end if;
+    return jsonb_build_object('ok',true,'notification_id',notification.id,'admitted',0,'replayed',true);
   end if;
 
   insert into ops.web_push_outbox(notification_id,installation_id,generation,target_kind,target_id,target_ref,expires_at)

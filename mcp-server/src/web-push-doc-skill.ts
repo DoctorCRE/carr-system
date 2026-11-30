@@ -1,10 +1,10 @@
-import { isKnownPartner } from "./identity.js";
+import { isKnownPartner } from "./partner-slugs.ts";
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const DESTINATION =
   /^\/(?:doc-chats|deals|leads|vendors)(?:\?[A-Za-z0-9_-]+=[A-Za-z0-9._~-]+(?:&[A-Za-z0-9_-]+=[A-Za-z0-9._~-]+)*)?$/;
 
-type Admission = { ok: true; notification_id: string; admitted: number };
+type Admission = { ok: true; notification_id: string; admitted: number; replayed?: true };
 type AdmissionClient = {
   query(text: string, values: (string | null)[]): Promise<{ rows: { result: Admission }[] }>;
 };
