@@ -1,5 +1,5 @@
 {
-  "expected": 412,
+  "expected": 413,
   "external": [
     "invoice-review-regressions.postgres.mjs"
   ],

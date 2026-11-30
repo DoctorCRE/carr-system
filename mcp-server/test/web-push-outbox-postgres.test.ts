@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { Validator } from "@cfworker/json-schema";
 import pg from "pg";
+import { admitDocSkillPush } from "../src/web-push-doc-skill.ts";
 import { drainPushOutbox } from "../src/web-push-outbox.ts";
 import type { PushKeys } from "../src/web-push-sender.ts";
 import { postgresDatabase } from "./helpers/postgres-database.mjs";
@@ -36,7 +37,7 @@ test("durable outbox lifecycle and concurrent consumers on real PostgreSQL", asy
   };
   const enqueue = async () => {
     const n = randomUUID();
-    await c.query("insert into ops.notification values($1,$2)", [n, actor]);
+    await c.query("insert into ops.notification(id,recipient_actor) values($1,$2)", [n, actor]);
     return (
       await c.query<{ id: string }>(
         "insert into ops.web_push_outbox(notification_id,installation_id,generation,target_kind,target_id,target_ref,expires_at) values($1,$2,1,'reply_draft',$3,'al1_synthetic',clock_timestamp()+interval '1 day') returning id",
@@ -52,7 +53,15 @@ test("durable outbox lifecycle and concurrent consumers on real PostgreSQL", asy
     ).rows;
   try {
     await c.query(`create schema ops; create table actor(id uuid primary key,slug text,active boolean,kind text);
-   create table ops.notification(id uuid primary key,recipient_actor uuid references actor(id));
+   create table ops.notification(
+     id uuid primary key default gen_random_uuid(),recipient_actor uuid not null references actor(id),
+     subject_type text not null default 'reply_draft',subject_ref text, event_ref uuid, event_source text,
+     reason text,severity text,dedupe_key text,
+     deep_link text not null default '/' check (
+       deep_link ~ '^/([A-Za-z0-9._~-][A-Za-z0-9._~/-]*)?$' and length(deep_link) <= 301),
+     unique(recipient_actor,dedupe_key)
+   );
+   create table ops.notification_delivery(notification_id uuid,state text,held_until timestamptz);
    create table ops.notification_preference(actor uuid primary key,device_opt_in boolean,quiet_hours_start time,quiet_hours_end time,timezone text);
    create table activity(id uuid primary key,email_context jsonb);
    create table email_proposal(id uuid primary key,activity_id uuid,owner text,kind text,status text);
@@ -304,6 +313,213 @@ test("durable outbox lifecycle and concurrent consumers on real PostgreSQL", asy
       );
       assert.equal(new Validator(schema).validate(status).valid, true);
       assert.ok(!JSON.stringify(status).includes("endpoint"));
+    });
+    await c.query(
+      await readFile(new URL("../../migrations/1190_web_push_doc_skill_admission.sql", import.meta.url), "utf8"),
+    );
+    await c.query("grant usage on schema ops to carr_writer; grant select on actor to carr_writer");
+    const dell = randomUUID();
+    await c.query("insert into actor values($1,'dell',true,'human')", [dell]);
+    await c.query("insert into ops.web_push_session values($1,$2,false),($3,$4,true)", [
+      "b".repeat(64),
+      dell,
+      "c".repeat(64),
+      actor,
+    ]);
+    for (const [owner, hash, endpoint] of [
+      [dell, "b".repeat(64), "dell"],
+      [actor, "c".repeat(64), "closed"],
+    ]) {
+      await c.query(
+        `insert into ops.web_push_subscription(installation_id,actor_id,session_hash,generation,state,endpoint,p256dh,auth,vapid_key_version)
+         values(gen_random_uuid(),$1,$2,1,'active',$3,$4,$5,'v1')`,
+        [owner, hash, `https://web.push.apple.com/${endpoint}`, publicKey, randomBytes(16).toString("base64url")],
+      );
+    }
+    const chat = randomUUID();
+    const turn = randomUUID();
+    const child = randomUUID();
+    const question = randomUUID();
+    const questionEvent = {
+      user_id: actor,
+      event_key: question,
+      kind: "doc_skill_question",
+      title: "Doc has a question",
+      open_url: `/doc-chats?chat=${chat}&turn=${turn}&child_job=${child}&question=${question}`,
+      doc_skill: {
+        target: { kind: "lead", id: source },
+        conversation_id: chat,
+        turn_id: turn,
+        child_job_id: child,
+        question_id: question,
+      },
+    };
+    const admit = async (event: unknown) => {
+      await c.query("set role carr_writer");
+      try {
+        return await admitDocSkillPush(c, event);
+      } finally {
+        await c.query("reset role");
+      }
+    };
+    const sent: string[] = [];
+    const drain = async () =>
+      drainPushOutbox(c, keys, async (url) => {
+        sent.push(String(url));
+        return new Response(null, { status: 201 });
+      });
+
+    await t.test("committed Doc questions and results submit only to the owner and never replay", async () => {
+      await c.query("truncate ops.web_push_attempt,ops.web_push_outbox,ops.web_push_circuit");
+      const result = {
+        ...questionEvent,
+        event_key: randomUUID(),
+        kind: "doc_skill_result",
+        title: "Doc's result is ready",
+        open_url: `/doc-chats?chat=${chat}&turn=${turn}`,
+      };
+      for (const event of [questionEvent, result]) {
+        const admission = await admit(event);
+        assert.equal(admission.ok, true);
+        assert.equal(admission.admitted, 1);
+        assert.deepEqual(await admit(event), { ...admission, admitted: 0, replayed: true });
+        const rows = await c.query(
+          `select recipient_actor,deep_link,ops.notification.reason,severity,target_kind,target_id,target_ref,installation_id,
+                  ops.notification_visible(notification_id) as visible
+           from ops.notification join ops.web_push_outbox on notification_id=ops.notification.id
+           where notification_id=$1`,
+          [admission.notification_id],
+        );
+        assert.deepEqual(rows.rows, [
+          {
+            recipient_actor: actor,
+            deep_link: event.open_url,
+            reason: event.title,
+            severity: event.kind === "doc_skill_question" ? "action_required" : "completion",
+            target_kind: event.kind,
+            target_id: source,
+            installation_id: installation,
+            visible: false,
+            target_ref: `al1_${Buffer.from(`ds:${event.event_key}`).toString("base64url")}`,
+          },
+        ]);
+      }
+      const legacy = await c.query(
+        `insert into ops.notification(recipient_actor,subject_type,subject_ref,deep_link)
+         values($1,'deal',$2,'/deals?deal='||$2) returning ops.notification_visible(id) as visible`,
+        [actor, source],
+      );
+      assert.equal(legacy.rows[0]?.visible, true);
+      await assert.rejects(admit({ ...questionEvent, title: "Different summary" }), /doc_skill_push_event_conflict/);
+      await drain();
+      assert.deepEqual(
+        sent,
+        Array.from({ length: 2 }, () => "https://web.push.apple.com/synthetic"),
+      );
+      assert.deepEqual(
+        (await state()).map((row) => row.state),
+        ["provider_accepted", "provider_accepted"],
+      );
+      assert.equal((await admit(questionEvent)).admitted, 0);
+      await drain();
+      assert.equal(sent.length, 2);
+      assert.equal(
+        (await c.query("select count(*)::int as count from ops.notification where dedupe_key like 'doc_skill:%'"))
+          .rows[0].count,
+        2,
+      );
+    });
+
+    await t.test("Doc event replay after subscription rotation adds no outbox rows", async () => {
+      await c.query("begin");
+      try {
+        const event = { ...questionEvent, event_key: randomUUID() };
+        const setGeneration = (generation: number) =>
+          c.query("update ops.web_push_subscription set generation=$1 where installation_id=$2", [
+            generation,
+            installation,
+          ]);
+        await setGeneration(1);
+        const admission = await admit(event);
+        assert.equal(admission.admitted, 1);
+
+        await setGeneration(2);
+        const replay = await admit(event);
+        assert.equal(replay.admitted, 0);
+        assert.equal(replay.replayed, true);
+        assert.equal(replay.notification_id, admission.notification_id);
+        const { rows } = await c.query<{ generation: number }>(
+          "select generation from ops.web_push_outbox where notification_id=$1",
+          [admission.notification_id],
+        );
+        assert.deepEqual(rows, [{ generation: 1 }]);
+      } finally {
+        await c.query("rollback");
+      }
+    });
+
+    await t.test("Doc preflight rechecks owner, device preference, quiet hours and subscription", async () => {
+      for (const [change, expected, reason] of [
+        ["update ops.notification_preference set device_opt_in=false", "held", "preference_off"],
+        [
+          `update ops.notification_preference set quiet_hours_start=(localtime-interval '1 hour')::time,
+           quiet_hours_end=(localtime+interval '1 hour')::time,timezone=current_setting('TimeZone')`,
+          "held",
+          "quiet_hours",
+        ],
+        [`update actor set active=false where slug='joe'`, "cancelled", "source_unavailable"],
+        [
+          `update ops.web_push_session set closed=true where session_hash=repeat('a',64)`,
+          "cancelled",
+          "subscription_unavailable",
+        ],
+        [
+          `update ops.web_push_subscription set state='revoked',endpoint=null,p256dh=null,auth=null,vapid_key_version=null
+           where installation_id='${installation}'`,
+          "cancelled",
+          "subscription_unavailable",
+        ],
+      ] as const) {
+        await c.query("truncate ops.web_push_attempt,ops.web_push_outbox,ops.web_push_circuit");
+        await c.query(`update actor set active=true; update ops.web_push_session set closed=false where session_hash=repeat('a',64);
+          update ops.notification_preference set device_opt_in=true,quiet_hours_start=null,quiet_hours_end=null`);
+        await admit({ ...questionEvent, event_key: randomUUID() });
+        const claim = await sql("claim");
+        assert.equal(claim?.state, "submitting");
+        await c.query(change);
+        assert.deepEqual(await sql("preflight", claim), { state: expected });
+        assert.deepEqual(await state(), [{ state: expected, reason }]);
+        sent.length = 0;
+        await drain();
+        assert.deepEqual(sent, []);
+      }
+    });
+
+    await t.test("SQL admission refuses invalid partners, kinds and destinations", async () => {
+      const before = (await c.query("select count(*) from ops.notification")).rows;
+      const args = [
+        "joe",
+        randomUUID(),
+        "doc_skill_result",
+        source,
+        "al1_synthetic",
+        "/deals?deal=example",
+        "Result ready",
+      ];
+      for (const [index, value] of [
+        [0, "system"],
+        [2, "reply_draft"],
+        [4, "invalid-reference"],
+        [5, "//elsewhere.invalid"],
+        [6, "  "],
+      ] as const) {
+        const invalid = args.with(index, value);
+        await assert.rejects(
+          c.query("select ops.web_push_admit_doc_skill($1,$2,$3,$4,$5,$6,$7)", invalid),
+          /invalid_doc_skill_push/,
+        );
+      }
+      assert.deepEqual((await c.query("select count(*) from ops.notification")).rows, before);
     });
   } finally {
     await db.close();
