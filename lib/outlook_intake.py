@@ -93,6 +93,7 @@ name, address or body reaches the status line, the launchd log or the run row.
 from __future__ import annotations
 
 import argparse
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 
 from dataclasses import dataclass, field, replace
@@ -643,7 +644,8 @@ def _load(db: Path, account_id: int | None = None, account_address: str | None =
         context_columns = ', '.join(name if name in columns else f'NULL AS {name}'
                                     for name in ('message_id', 'conversation_id', 'cc', 'flag_status', 'flag_due_unix',
                                                  'flag_completed_unix', 'folder_links_unresolved', 'body_completeness',
-                                                 'body_outcome', 'authored', 'history'))
+                                                 'body_outcome', 'authored', 'history', 'sent_item_id', 'binding_id',
+                                                 'mailbox_user_id', 'sent_at'))
         mails = [dict(r) for r in con.execute(
             'SELECT id, sender, sender_name, recipients, subject, body, preview, body_kind, sent_unix, copy_key, '
             f'{local_keys}, {signature_html}, {context_columns} FROM messages')]
@@ -722,6 +724,10 @@ def _load(db: Path, account_id: int | None = None, account_address: str | None =
         mails = admitted
         for m in mails:
             m['folders'] = paths.get(m['id'], [])
+            m['sent_folder'] = (m['sent_item_id'] is not None and account_id is not None and ownership.get(m['id']) == {account_id}
+                                and not m['folder_links_unresolved'] and bool(m['folders'])
+                                and folder_classes.get(m['id']) == {'sent'}
+                                and all(path.lower() in FOLDER_CLASSES['sent'] for path in m['folders']))
         meta.update(_coverage_counts(mails, folder_classes))
         for m in mails:
             message_id = m.pop('id')
@@ -737,6 +743,57 @@ def _load(db: Path, account_id: int | None = None, account_address: str | None =
         return meta, mails, events
     finally:
         con.close()
+
+
+def _capture_token(value: object) -> str | None:
+    return value if isinstance(value, str) and value.isprintable() and value == value.strip() else None
+
+
+def _sent_captures(mails: list[dict], settings: OutlookSettings) -> None:
+    rows = [m for m in mails if m['sent_folder'] and _capture_token(m['sent_item_id'])
+            and (m['sender'] or '').lower() == settings.account.lower()]
+    if not rows:
+        return
+    from lib.outlook_outbox import managed_bindings
+    try:
+        bindings = Counter((row['mailbox_user_id'], row['binding_id'])
+                           for row in managed_bindings(settings, settings.send_state))
+    except (OSError, ValueError, KeyError, TypeError):
+        bindings = Counter()
+
+    by_item = defaultdict(list)
+    items_by_binding = defaultdict(set)
+    items_by_message = defaultdict(set)
+    for mail in rows:
+        mid = engine_mail.decoded_email_identity(mail).get('message_id')
+        item = mail['sent_item_id']
+        binding = _capture_token(mail['binding_id'])
+        mailbox = _capture_token(mail['mailbox_user_id'])
+        if not mailbox or not binding or bindings[mailbox, binding] != 1:
+            binding = None
+        if binding is not None:
+            items_by_binding[binding].add(item)
+        sent_at = mail['sent_at']
+        if sent_at is not None:
+            try:
+                if 'T' not in sent_at or datetime.fromisoformat(sent_at).utcoffset() is None:
+                    raise ValueError
+            except (TypeError, ValueError):
+                binding, sent_at = None, None
+        by_item[item].append((mail, mid, binding, sent_at))
+        items_by_message[mid].add(item)
+
+    for item, observations in by_item.items():
+        messages = {mid for _, mid, _, _ in observations}
+        if None in messages or len(messages) != 1 or len(items_by_message[next(iter(messages))]) != 1:
+            continue
+        evidence = {(binding, sent_at) for _, _, binding, sent_at in observations}
+        binding, sent_at = next(iter(evidence)) if len(evidence) == 1 else (None, None)
+        if binding is not None and len(items_by_binding[binding]) != 1:
+            binding = None
+        capture: engine_mail.SentCapture = dict(sent_item_id=item, binding_id=binding, sent_at=sent_at)
+        for mail, _, _, _ in observations:
+            mail['sent_capture'] = capture
 
 
 def _decoder_health(meta: dict, since: int, now: datetime, baseline: dict) -> dict:
@@ -982,11 +1039,11 @@ def _best_copies(mails: list[dict], state: dict | None = None) -> list[dict]:
     rows.sort(key=lambda m: (m['ck'], m['sent_unix'] or 0))
     out: list[dict] = []
     for m in rows:
-        if m['local_keys']:
+        if m['local_keys'] or 'sent_capture' in m:
             m['first_sent'] = m['sent_unix']
             out.append(m)
             continue
-        last = out[-1] if out and not out[-1]['local_keys'] else None
+        last = out[-1] if out and not out[-1]['local_keys'] and 'sent_capture' not in out[-1] else None
         if last and last['ck'] == m['ck'] and m['sent_unix'] - last['first_sent'] <= COPY_WINDOW:
             if _flag_of(last) != _flag_of(m):  # copies that disagree on the flag leave it unknown
                 m['flag_status'] = last['flag_status'] = None
@@ -1458,7 +1515,7 @@ class Run:
                     or (m['sent_unix'] < since and not self.engine.holds(message_id) and m['ident'] not in self.file_idents)):
                 continue
             sender = m['sender'].lower()
-            inbound = not _internal(sender, self.settings.internal_domain)
+            inbound = 'sent_capture' not in m and not _internal(sender, self.settings.internal_domain)
             fields = sources.get(sender, sources.get(_domain(sender))) if sources and inbound else None
             if inbound and matcher.classify(sender) == 'missing' and proposable(sender):
                 candidates.append((m, message_id, fields is not None))
@@ -1471,6 +1528,8 @@ class Run:
             email = {**identity, 'sender': sender, 'recipients': recipients,
                      'subject': m['subject'] or '', 'body': m['text'],
                      **({'sender_name': m['sender_name']} if m.get('sender_name') else {})}
+            if 'sent_capture' in m:
+                email['sent_capture'] = m['sent_capture']
             authored, history = m.get('authored'), m.get('history')
             if m['full'] and isinstance(authored, str) and isinstance(history, str):
                 email.update(authored=authored, history=history)
@@ -2571,7 +2630,8 @@ def _run(out: Path, home: Path, ports: Ports, state: dict, settings: OutlookSett
                                                       and now.timestamp() >= state['calendar_review_at'])
     review_due |= bool(ports.engine) != state.get('calendar_agenda_engine', False)
     if ports.engine:
-        pending_writes |= any('request' in progress for progress in state.get('engine_leads', {}).values())
+        pending_writes |= (not state.get('engine_mail', {}).get('sent_capture_scanned')
+                           or any('request' in progress for progress in state.get('engine_leads', {}).values()))
     from lib.outlook_field_census import SCHEMA as field_census_schema
     if not catch_up and state.get('field_census_schema') == field_census_schema and state.get('account_binding') == _hash(settings.account.strip().lower()) and not state.get('decoder_degraded') and state.get('folder_account_id') == settings.folder_account_id and all(name in state for name in MAIL_STORE_COUNTERS) and 'email_index_published' in state and state.get('store') == signature and not hydration_due and not review_due and not contacts_changed and state.get('signature_policy') == SIGNATURE_POLICY and state.get('attachment_policy') == 2 and not state.get('attachments_pending') and not state.get('attachments_uncached') and not pending_writes and state.get('calendar_policy') == CALENDAR_POLICY and not state.get('reads_due') and not engine_mail.due(state, now):
         if state.get('pending_full'):
@@ -2654,6 +2714,8 @@ def _process(out, ports, settings, state, signature, now, matcher, meta, mails, 
         _save(out, state)
         return Outcome('failed', 'calendar_decode_empty', work.counts)
 
+    if ports.engine:
+        _sent_captures(mails, settings)
     if catch_up:
         selected = []
         for mail in mails:
@@ -2782,6 +2844,7 @@ def _process(out, ports, settings, state, signature, now, matcher, meta, mails, 
     if not catch_up:
         _prune(state, now)
     if work.engine and not catch_up:
+        state['engine_mail']['sent_capture_scanned'] = True
         work.engine.prune()
         oldest = (now - UNRESOLVED_DAYS).timestamp()
         state['engine_leads'] = {k: p for k, p in state['engine_leads'].items()

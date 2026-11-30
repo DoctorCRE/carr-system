@@ -33,6 +33,7 @@ from lib import email_router
 from lib import engine_mail
 from lib import model_call
 from lib import outlook_intake as intake
+from lib import outlook_outbox
 from lib import unresolved_email
 from lib.outlook_settings import load_settings
 from outlook_test_support import write_settings
@@ -117,6 +118,11 @@ def write_db(path: Path, mails=(), events=(), found=1000, verified=999, identiti
             con.execute(f'ALTER TABLE messages ADD COLUMN {field} {"INTEGER" if field.endswith("_unix") else "TEXT"}')
             for row_id, m in enumerate(mails, 1):
                 con.execute(f'UPDATE messages SET {field}=? WHERE id=?', (m.get(field), row_id))
+    for field in ('sent_item_id', 'binding_id', 'mailbox_user_id', 'sent_at'):
+        if any(field in m for m in mails):
+            con.execute(f'ALTER TABLE messages ADD COLUMN {field}')
+            con.executemany(f'UPDATE messages SET {field}=? WHERE id=?',
+                            [(m.get(field), row_id) for row_id, m in enumerate(mails, 1)])
     if any('authored' in m or 'history' in m for m in mails):
         con.execute('ALTER TABLE messages ADD COLUMN authored TEXT')
         con.execute('ALTER TABLE messages ADD COLUMN history TEXT')
@@ -150,7 +156,11 @@ def write_db(path: Path, mails=(), events=(), found=1000, verified=999, identiti
             account = m.get('folder_account', 7)
             if account is not None:
                 con.execute("INSERT OR IGNORE INTO folders VALUES(?,?,'Inbox','top',NULL)", (account, account))
-                con.execute('INSERT INTO message_folders VALUES(?,?)', (row_id, account))
+                folder = account
+                if m.get('sent_folder'):
+                    folder = -100 - account
+                    con.execute("INSERT OR IGNORE INTO folders VALUES(?,?,'Sent Items','top',NULL)", (folder, account))
+                con.execute('INSERT INTO message_folders VALUES(?,?)', (row_id, folder))
     con.commit()
     con.close()
 
@@ -6579,6 +6589,107 @@ class EngineMailTest(unittest.TestCase):
                        body='\nName: Avery Example\nEmail: avery@example.test\nRequest: Help finding a clinic lease.\n',
                        message_id=' < Lead@Example.test > '),
                 'conversation_id': 'notice-thread', **overrides}
+
+    def sent_fixture(self):
+        fixture = json.loads((ROOT / 'ops/fixtures/home-mail/send-outcomes.json').read_text())
+        capture = {field: fixture['capture'][field] for field in ('sent_item_id', 'binding_id', 'sent_at')}
+        attempt = fixture['attempts']['confirmed']
+        settings = load_settings(self.home)
+        key = outlook_outbox._legacy_key(attempt['draft_id'], attempt['approved_revision'])
+        ledger = outlook_outbox.managed_path(settings.send_state, key)
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text(json.dumps({
+            'profile': {'owner': settings.owner, 'account': settings.account},
+            'attempt': attempt,
+            'binding': {'binding_id': capture['binding_id'], 'prepared_item_id': 'sample-prepared-item',
+                        'route': 'background'},
+        }))
+        row = dict(mail(OWNER, -timedelta(hours=1), recipients=CLIENT.email, message_id='<bound@example.test>'),
+                   sent_folder=True, mailbox_user_id=attempt['mailbox_user_id'], **capture)
+        return row, capture
+
+    def test_routine_main_posts_exact_sent_capture_and_independent_lookalike(self):
+        exact, capture = self.sent_fixture()
+        lookalike = dict(exact, message_id='<lookalike@example.test>', sent_item_id='independent-copy',
+                         binding_id=None, mailbox_user_id=None, sent_at='2026-10-20T14:00:00+00:00')
+        write_db(self.fake.fixture, [exact, lookalike, exact])
+        settings = replace(load_settings(self.home), engine_mail=True, engine_credentials=self.tmp / 'synthetic')
+        with patch.object(intake, '__file__', str(self.repo / 'lib/outlook_intake.py')), \
+                patch.object(Path, 'home', return_value=self.home), \
+                patch.object(intake, 'load_settings', return_value=settings), \
+                patch.object(intake, 'datetime', wraps=datetime) as clock, \
+                patch.object(intake, '_carr', return_value=self.fake.carr), \
+                patch.object(intake, '_contacts', return_value=self.fake.contacts), \
+                patch.object(intake, '_decoder', return_value=self.fake.decode), \
+                patch.object(engine_mail, 'connect', return_value=self.engine.door('joe')), \
+                patch.object(email_router, 'step'), patch('sys.stdout'):
+            clock.now.return_value = NOW
+            self.assertEqual(intake.main(), 0)
+        posts = self.engine.posts('/jobs/activities')
+        self.assertEqual(len(posts), 2)
+        emails = {post['email']['message_id']: post['email'] for post in posts}
+        self.assertEqual(emails['bound@example.test'].get('sent_capture'), capture)
+        self.assertEqual(emails['lookalike@example.test']['sent_capture'],
+                         {'sent_item_id': 'independent-copy', 'binding_id': None, 'sent_at': lookalike['sent_at']})
+
+    def test_routine_inbox_does_not_post_sent_capture(self):
+        row, _ = self.sent_fixture()
+        self.assertEqual(self.run_intake([dict(row, sent_folder=False)]).state, 'succeeded')
+        [post] = self.engine.posts('/jobs/activities')
+        self.assertNotIn('sent_capture', post['email'])
+
+    def test_routine_sent_binding_requires_unambiguous_valid_same_mailbox_marker(self):
+        exact, _ = self.sent_fixture()
+        cases = {
+            'malformed': {'binding_id': ' sample-binding-1011 '},
+            'foreign': {'mailbox_user_id': str(uuid.UUID(int=42))},
+            'unknown': {'binding_id': 'unregistered-binding'},
+            'ambiguous-first': {},
+            'ambiguous-second': {},
+        }
+        rows = [dict(exact, message_id=f'<{name}@example.test>', sent_item_id=f'sent-{name}', **changes)
+                for name, changes in cases.items()]
+        self.assertEqual(self.run_intake(rows).state, 'succeeded')
+        posts = self.engine.posts('/jobs/activities')
+        self.assertEqual({p['email']['sent_capture']['sent_item_id'] for p in posts},
+                         {row['sent_item_id'] for row in rows})
+        self.assertEqual({p['email']['sent_capture']['binding_id'] for p in posts}, {None})
+        self.assertEqual(self.run_intake([rows[-1]]).state, 'succeeded')
+        self.assertEqual(self.engine.posts('/jobs/activities'), posts)
+
+    def test_routine_sent_capture_upgrades_stored_request_and_recovers_lost_reply(self):
+        exact, capture = self.sent_fixture()
+        legacy = {k: v for k, v in exact.items() if k not in ('sent_item_id', 'binding_id', 'mailbox_user_id', 'sent_at')}
+        self.assertEqual(self.run_intake([legacy]).state, 'succeeded')
+        path = '/jobs/activities'
+        [before] = self.engine.posts(path)
+        self.assertNotIn('sent_capture', before['email'])
+        door = self.engine.door('joe')
+        state_path = self.out() / intake.STATE
+        state = json.loads(state_path.read_text())
+        state['engine_mail'].pop('sent_capture_scanned', None)
+        state_path.write_text(json.dumps(state))
+
+        def lose_reply(method, endpoint, raw):
+            reply = door(method, endpoint, raw)
+            if method == 'POST' and endpoint == path:
+                entry = json.loads(state_path.read_text())['engine_mail']['emails']['bound@example.test']
+                self.assertEqual(entry['request'], json.loads(raw))
+                self.assertNotIn('outcome', entry)
+                self.assertLess(reply.status, 300)
+                return engine_mail.Reply(0, {})
+            return reply
+
+        with patch.object(self.engine, 'door', return_value=lose_reply):
+            self.assertEqual(self.run_intake([exact], touch=False).reason, 'writes_failed')
+        self.assertEqual(self.run_intake([], touch=False).state, 'succeeded')
+        before, first, retry = self.engine.posts(path)
+        self.assertNotEqual(first['idempotency_key'], before['idempotency_key'])
+        self.assertEqual(first['email'], {**before['email'], 'sent_capture': capture})
+        self.assertEqual(first, retry)
+        self.assertEqual(len(self.engine.activities), 1)
+        self.assertEqual(self.run_intake([exact]).state, 'succeeded')
+        self.assertEqual(len(self.engine.posts(path)), 3)
 
     def test_lead_source_notice_saves_exact_email_and_prospect(self):
         notice = self.lead_notice()

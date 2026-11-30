@@ -4,11 +4,12 @@ The doors are fixed in the engine repository's docs/new-database.md, "Doors the 
 system calls". Intake calls them only when outlook.json sets engine_mail; otherwise
 nothing here runs and intake writes the record layer as before.
 
-An email is sent once per Message-ID: when its full text decodes, or with its preview
+An email first posts when its full text decodes, or with its preview
 once FULL_TEXT_WAIT has passed since intake first saw it. Each request stays in the
 private intake state until the engine answers it, and a retry derives the same key from
 the mailbox, the Message-ID and the step, so a crashed run converges. The other partner's
-mailbox derives another key and the engine answers its stored activity. An attachment is
+mailbox derives another key and the engine answers its stored activity. Exact Sent evidence
+can be added to an ordinary capture with its own key. An attachment is
 uploaded by hash, then tied to its email and deal in a separate call; a tie the engine
 refuses with email_not_stored waits for a later run, and the file counts as done only
 once its tie settles. Each run also reads one page of the emails filed to a deal and
@@ -30,7 +31,7 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Callable, Optional
+from typing import Callable, Optional, TypedDict
 import urllib.error
 from urllib.parse import quote
 import urllib.request
@@ -62,6 +63,12 @@ class Reply:
 
 
 Door = Callable[[str, str, Optional[bytes]], Reply]
+
+
+class SentCapture(TypedDict):
+    sent_item_id: str
+    binding_id: str | None
+    sent_at: str | None
 
 
 def decoded_email_identity(mail: dict) -> dict[str, str]:
@@ -163,9 +170,10 @@ class Mailbox:
         return self.emails.get(message_id, {}).get('activity_id')
 
     def offer(self, message_id: str, sent: int, ready: bool, rank: tuple, inbound: bool, activity: dict) -> None:
-        """One decoded copy of an email; the most complete copy of each Message-ID is the one sent."""
+        """Keep the verified Sent copy when available, preferring the most complete body."""
         held = self.offers.get(message_id)
-        if held is None or (ready, rank) > held[:2]:
+        if held is None or ('sent_capture' in activity['email'], ready, rank) > (
+                'sent_capture' in held[-1]['email'], *held[:2]):
             self.offers[message_id] = (ready, rank, sent, inbound, activity)
 
     def pin_proposal_email_identity(self, mail: dict) -> dict[str, str]:
@@ -216,10 +224,20 @@ class Mailbox:
             return 'settled' if 'outcome' in entry else 'pending'
         return None
 
+    def sent_activity_key(self, message_id: str, capture: SentCapture) -> str:
+        return self.key(message_id, 'activity-sent', json.dumps(capture, sort_keys=True))
+
     def _stage_emails(self) -> None:
         for message_id, (ready, _, sent, inbound, activity) in self.offers.items():
             entry = self.emails.setdefault(message_id, {'sent': sent, 'seen': self.at})
-            if 'request' in entry:
+            capture: SentCapture | None = activity['email'].get('sent_capture')
+            if request := entry.get('request'):
+                if request['kind'] == 'email' and capture is not None and 'sent_capture' not in request['email']:
+                    # The ordinary request may already have committed under its original key.
+                    entry.update(request={**request, 'idempotency_key': self.sent_activity_key(message_id, capture),
+                                          'email': {**request['email'], 'sent_capture': capture}})
+                    entry.pop('outcome', None)
+                    entry.pop('attempts', None)
                 continue
             if not ready and self.at - entry['seen'] < FULL_TEXT_WAIT.total_seconds():
                 self.count('engine_emails_waiting')
@@ -231,7 +249,8 @@ class Mailbox:
                 email.pop('conversation_id', None)
                 activity = {**activity, 'email': {**email, **identity}}
             step = 'lead-intake' if lead_notice else 'activity'
-            entry.update(inbound=inbound, request={'idempotency_key': self.key(message_id, step), **activity})
+            key = self.sent_activity_key(message_id, capture) if capture is not None else self.key(message_id, step)
+            entry.update(inbound=inbound, request={'idempotency_key': key, **activity})
             if lead_notice:
                 authored, history = (activity['email'].get(field) for field in ('authored', 'history'))
                 if all(isinstance(part, str) and '\0' not in part for part in (authored, history)):
