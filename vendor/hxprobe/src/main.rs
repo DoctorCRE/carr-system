@@ -204,6 +204,11 @@ fn cmd_db(path: &str, db_path: &str, files_dir: Option<&str>) {
              folder_links_unresolved INTEGER NOT NULL,
              authored     TEXT,
              history      TEXT,
+             sent_item_id TEXT,
+             -- No managed binding marker has been verified in HxStore.
+             binding_id   TEXT,
+             mailbox_user_id TEXT,
+             sent_at      TEXT,
              CHECK ((authored IS NULL) = (history IS NULL))
          );
          CREATE TABLE message_folders (
@@ -433,9 +438,10 @@ fn cmd_db(path: &str, db_path: &str, files_dir: Option<&str>) {
                     html,body_words,html_bytes,body_kind,body_completeness,body_outcome,sent_unix,sent_utc,
                     subject_inherited,preview,body_source,copies,copy_key,local_keys,
                     flag_status,flag_due_unix,flag_completed_unix,moved_to_other,pinned,received_unix,
-                    folder_links_unresolved,authored,history)
+                    folder_links_unresolved,authored,history,sent_item_id,sent_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,
-                         datetime(?14,'unixepoch'),0,?15,?16,?17,NULL,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
+                         datetime(?14,'unixepoch'),0,?15,?16,?17,NULL,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,
+                         CASE WHEN ?28 IS NOT NULL THEN strftime('%Y-%m-%dT%H:%M:%SZ',?14,'unixepoch') END)",
             )
             .expect("prepare");
 
@@ -452,6 +458,11 @@ fn cmd_db(path: &str, db_path: &str, files_dir: Option<&str>) {
                 .map(|p| p.address.as_str())
                 .collect();
             let split = r.html.as_deref().filter(|_| !r.lossy_html).and_then(body::split_html);
+            let sent_item_id = r.folder.and_then(|id| folders.folders.get(&id))
+                .filter(|f| f.parent == folder::Parent::Top && f.name.as_deref().is_some_and(|name| {
+                    matches!(name.to_ascii_lowercase().as_str(), "sent" | "sent items" | "sent mail")
+                }))
+                .map(|f| format!("hxstore:{}:{}", f.account_id, r.key));
             ins.execute(rusqlite::params![
                 m.block as i64,
                 m.sender,
@@ -480,6 +491,7 @@ fn cmd_db(path: &str, db_path: &str, files_dir: Option<&str>) {
                 r.folder.is_none() as i64,
                 split.as_ref().map(|s| s.authored.as_str()),
                 split.as_ref().map(|s| s.history.as_str()),
+                sent_item_id,
             ])
             .expect("insert");
             let message_id = tx.last_insert_rowid();

@@ -258,6 +258,19 @@ class Mailbox:
 
     def email_requests(self, since: int | None) -> dict[str, dict]:
         self._stage_emails()
+        ambiguity = self.state.get('sent_capture_ambiguity', {})
+        messages, bindings = set(ambiguity.get('messages', ())), set(ambiguity.get('bindings', ()))
+        if messages or bindings:
+            for mid, entry in self.emails.items():
+                request = entry.get('request', {})
+                capture: SentCapture | None = request.get('email', {}).get('sent_capture')
+                if ('outcome' in entry or not capture or capture['binding_id'] is None
+                        or (mid not in messages and capture['binding_id'] not in bindings)):
+                    continue
+                unbound: SentCapture = {**capture, 'binding_id': None}
+                entry['request'] = {**request, 'idempotency_key': self.sent_activity_key(mid, unbound),
+                                    'email': {**request['email'], 'sent_capture': unbound}}
+                entry.pop('attempts', None)
         return {mid: entry['request'] for mid, entry in self.emails.items()
                 if 'request' in entry and 'outcome' not in entry
                 and (since is None or (mid in self.offers

@@ -217,6 +217,12 @@ fn db_command_exports_private_causes_with_original_identity() {
         ("sender".into(), "unclassified".into()), ("subject".into(), "source_absent".into())]);
     assert_eq!(con.query_row("SELECT subject FROM message_objects WHERE local_key=70", [],
         |r| r.get::<_, Option<String>>(0)).unwrap(), None);
+    type SentEvidence = (Option<String>, Option<String>, Option<String>, Option<String>);
+    let evidence: SentEvidence = con.query_row(
+        "SELECT sent_item_id, binding_id, mailbox_user_id, sent_at FROM messages WHERE local_keys='70'",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).unwrap();
+    assert_eq!(evidence, (None, None, None, None));
     drop(con);
     std::fs::remove_dir_all(path).unwrap();
 }

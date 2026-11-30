@@ -6571,6 +6571,7 @@ class EngineMailTest(unittest.TestCase):
     run_intake = IntakeTest.run_intake
     out = IntakeTest.out
     attachment_fixture = IntakeTest.attachment_fixture
+    cli_mail_fixture = IntakeTest.cli_mail_fixture
 
     def setUp(self):
         IntakeTest.setUp(self)
@@ -6631,6 +6632,99 @@ class EngineMailTest(unittest.TestCase):
         self.assertEqual(emails['bound@example.test'].get('sent_capture'), capture)
         self.assertEqual(emails['lookalike@example.test']['sent_capture'],
                          {'sent_item_id': 'independent-copy', 'binding_id': None, 'sent_at': lookalike['sent_at']})
+
+    def test_native_sent_decode_posts_store_item_identity_and_time(self):
+        helpers = runpy.run_path(str(ROOT / 'ops/hxstore-local-key-selftest.py'))
+        records = [
+            helpers['message'](70, sender=OWNER, sent=ts(-timedelta(hours=1)), folder=51,
+                               subject='Synthetic Sent item'),
+            helpers['recipient'](70, 71, 204, CLIENT.email),
+            helpers['body'](70, html='<p>A full synthetic Sent message.</p>'),
+        ]
+        self.assertEqual(intake.run(self.repo, self.home, self.cli_mail_fixture(records)).state, 'succeeded')
+        [post] = self.engine.posts('/jobs/activities')
+        self.assertEqual(post['email']['message_id'], '70@example.test')
+        self.assertEqual(post['email'].get('sent_capture'), {
+            'sent_item_id': 'hxstore:7:70', 'binding_id': None, 'sent_at': '2026-10-20T14:00:00+00:00',
+        })
+
+    def test_sent_capture_normalizes_timestamps_for_engine(self):
+        exact, _ = self.sent_fixture()
+        cases = [
+            ('20261102T150000Z', '2026-11-02T15:00:00+00:00'),
+            ('20261020T140000-1559', '2026-10-20T14:00:00-15:59'),
+            ('2026-10-20T14:00:00+15:59', '2026-10-20T14:00:00+15:59'),
+            ('2026-10-20T14:00:00.123+00:00', '2026-10-20T14:00:00.123+00:00'),
+            ('2026-10-20T14:00:00+16:00', None),
+            ('2026-10-20T14:00:00-16:00', None),
+            ('2026-10-20T14:00:00+01:60', None),
+            ('2026-10-20T14:00:00+00:00:01', None),
+            ('0000-10-20T14:00:00Z', None),
+            ('2026-02-30T14:00:00Z', None),
+            ('2026-10-20T14:00:00', None),
+            ('2026-10-20T14Z', None),
+            ('invalid', None),
+        ]
+        rows = [dict(exact, message_id=f'<time-{i}@example.test>', sent_item_id=f'time-{i}',
+                     binding_id=None, sent_at=value) for i, (value, _) in enumerate(cases)]
+        self.assertEqual(self.run_intake(rows).state, 'succeeded')
+        captures = {post['email']['sent_capture']['sent_item_id']: post['email']['sent_capture']['sent_at']
+                    for post in self.engine.posts('/jobs/activities')}
+        self.assertEqual(captures, {f'time-{i}': expected for i, (_, expected) in enumerate(cases)})
+
+    def test_invalid_sent_time_does_not_block_activity_filing(self):
+        exact, capture = self.sent_fixture()
+        self.assertEqual(self.run_intake([dict(exact, sent_at='2026-10-20T14:00:00+16:00')]).state,
+                         'succeeded')
+        [post] = self.engine.posts('/jobs/activities')
+        self.assertEqual(post['email']['sent_capture'], {**capture, 'binding_id': None, 'sent_at': None})
+
+    def test_duplicate_sent_message_id_stays_unbound_after_one_item_disappears(self):
+        exact, _ = self.sent_fixture()
+        duplicate = dict(exact, sent_item_id='independent-copy', binding_id=None)
+        self.assertEqual(self.run_intake([exact, duplicate]).state, 'succeeded')
+        path = '/jobs/activities'
+        [first] = self.engine.posts(path)
+        self.assertNotIn('sent_capture', first['email'])
+        self.assertEqual(self.run_intake([exact]).state, 'succeeded')
+        _, survivor = self.engine.posts(path)
+        self.assertEqual(survivor['email']['sent_capture'], {
+            'sent_item_id': exact['sent_item_id'], 'binding_id': None, 'sent_at': None,
+        })
+
+    def test_duplicate_binding_stays_unbound_for_a_later_message(self):
+        exact, _ = self.sent_fixture()
+        duplicate = dict(exact, sent_item_id='other-sent-id', message_id='<other@example.test>')
+        self.assertEqual(self.run_intake([exact, duplicate]).state, 'succeeded')
+        path = '/jobs/activities'
+        self.assertEqual([p['email']['sent_capture']['binding_id'] for p in self.engine.posts(path)],
+                         [None, None])
+        self.assertEqual(self.run_intake([dict(exact, message_id='<later@example.test>',
+                                               sent_item_id='later-sent-id')]).state, 'succeeded')
+        later = self.engine.posts(path)[-1]['email']
+        self.assertEqual(later['message_id'], 'later@example.test')
+        self.assertIsNone(later['sent_capture']['binding_id'])
+
+    def test_duplicate_sent_items_clear_a_pending_binding_before_retry(self):
+        exact, capture = self.sent_fixture()
+        path = '/jobs/activities'
+        door = self.engine.door('joe')
+        pending = []
+
+        def unavailable(method, endpoint, raw):
+            if method == 'POST' and endpoint == path:
+                pending.append(json.loads(raw))
+                return engine_mail.Reply(503, {})
+            return door(method, endpoint, raw)
+
+        with patch.object(self.engine, 'door', return_value=unavailable):
+            self.assertEqual(self.run_intake([exact]).reason, 'writes_failed')
+        self.assertEqual(pending[0]['email']['sent_capture'], capture)
+        duplicate = dict(exact, sent_item_id='independent-copy', binding_id=None)
+        self.assertEqual(self.run_intake([exact, duplicate]).state, 'succeeded')
+        [retry] = self.engine.posts(path)
+        self.assertNotEqual(retry['idempotency_key'], pending[0]['idempotency_key'])
+        self.assertEqual(retry['email']['sent_capture'], {**capture, 'binding_id': None})
 
     def test_routine_inbox_does_not_post_sent_capture(self):
         row, _ = self.sent_fixture()

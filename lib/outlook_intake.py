@@ -749,11 +749,28 @@ def _capture_token(value: object) -> str | None:
     return value if isinstance(value, str) and value.isprintable() and value == value.strip() else None
 
 
-def _sent_captures(mails: list[dict], settings: OutlookSettings) -> None:
+SENT_TIMESTAMP = re.compile(
+    r'[0-9]{4}(?:-[0-9]{2}-[0-9]{2}|[0-9]{4})'
+    r'T[0-9]{2}(?::[0-9]{2}:[0-9]{2}|[0-9]{4})(\.[0-9]+)?'
+    r'(?:Z|[+-](?:0[0-9]|1[0-5]):?[0-5][0-9])'
+)
+
+
+def _sent_timestamp(value: object) -> str | None:
+    if not isinstance(value, str) or not (match := SENT_TIMESTAMP.fullmatch(value)):
+        return None
+    try:
+        instant = datetime.fromisoformat(value).isoformat(timespec='seconds')
+    except ValueError:
+        return None
+    return instant[:19] + (match[1] or '') + instant[19:]
+
+
+def _sent_captures(mails: list[dict], settings: OutlookSettings, state: dict) -> bool:
     rows = [m for m in mails if m['sent_folder'] and _capture_token(m['sent_item_id'])
             and (m['sender'] or '').lower() == settings.account.lower()]
     if not rows:
-        return
+        return False
     from lib.outlook_outbox import managed_bindings
     try:
         bindings = Counter((row['mailbox_user_id'], row['binding_id'])
@@ -773,15 +790,23 @@ def _sent_captures(mails: list[dict], settings: OutlookSettings) -> None:
             binding = None
         if binding is not None:
             items_by_binding[binding].add(item)
-        sent_at = mail['sent_at']
-        if sent_at is not None:
-            try:
-                if 'T' not in sent_at or datetime.fromisoformat(sent_at).utcoffset() is None:
-                    raise ValueError
-            except (TypeError, ValueError):
-                binding, sent_at = None, None
+        sent_at = _sent_timestamp(mail['sent_at'])
+        if sent_at is None and mail['sent_at'] is not None:
+            binding = None
         by_item[item].append((mail, mid, binding, sent_at))
         items_by_message[mid].add(item)
+
+    prior = state.get('sent_capture_ambiguity', {})
+    ambiguous_messages = set(prior.get('messages', ()))
+    ambiguous_messages.update(mid for mid, items in items_by_message.items() if mid and len(items) > 1)
+    ambiguous_bindings = set(prior.get('bindings', ()))
+    ambiguous_bindings.update(binding for binding, items in items_by_binding.items() if len(items) > 1)
+    changed = (len(ambiguous_messages) > len(prior.get('messages', ()))
+               or len(ambiguous_bindings) > len(prior.get('bindings', ())))
+    if changed:
+        state['sent_capture_ambiguity'] = {
+            'messages': sorted(ambiguous_messages), 'bindings': sorted(ambiguous_bindings),
+        }
 
     for item, observations in by_item.items():
         messages = {mid for _, mid, _, _ in observations}
@@ -789,11 +814,12 @@ def _sent_captures(mails: list[dict], settings: OutlookSettings) -> None:
             continue
         evidence = {(binding, sent_at) for _, _, binding, sent_at in observations}
         binding, sent_at = next(iter(evidence)) if len(evidence) == 1 else (None, None)
-        if binding is not None and len(items_by_binding[binding]) != 1:
+        if binding in ambiguous_bindings or not messages.isdisjoint(ambiguous_messages):
             binding = None
         capture: engine_mail.SentCapture = dict(sent_item_id=item, binding_id=binding, sent_at=sent_at)
         for mail, _, _, _ in observations:
             mail['sent_capture'] = capture
+    return changed
 
 
 def _decoder_health(meta: dict, since: int, now: datetime, baseline: dict) -> dict:
@@ -2714,8 +2740,8 @@ def _process(out, ports, settings, state, signature, now, matcher, meta, mails, 
         _save(out, state)
         return Outcome('failed', 'calendar_decode_empty', work.counts)
 
-    if ports.engine:
-        _sent_captures(mails, settings)
+    if ports.engine and _sent_captures(mails, settings, state) and not dry_run:
+        _save(out, state)
     if catch_up:
         selected = []
         for mail in mails:
