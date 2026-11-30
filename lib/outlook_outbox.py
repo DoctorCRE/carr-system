@@ -6,7 +6,8 @@ then reaches the engine through intake's door 19, so nothing here logs the sent 
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 import fcntl
@@ -15,12 +16,15 @@ import json
 import logging
 import os
 import re
+import shutil
+import tempfile
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Callable, Iterator, Mapping
 from urllib.parse import urlencode
 import uuid
 
 from lib import engine_mail, outlook_send as send
+from lib.outlook_attachments import ReplyAttachment, stage_reply_attachment
 from lib.outlook_settings import OutlookSettings, load_settings
 from lib.outlook_runtime import receipt_line
 
@@ -29,6 +33,11 @@ BEFORE_SEND = ('invalid_submission', 'submission_hash_mismatch', 'submission_rec
                'attachment_path_not_absolute', 'attachment_missing', 'attachment_outside_root',
                'attachment_not_regular_file', 'attachment_unreadable', 'attachments_too_large')
 NOT_PRESSED = frozenset(BEFORE_SEND + ('aborted_before_dispatch',))
+
+
+def _text_digest(subject: str, body: str) -> str:
+    return hashlib.sha256(json.dumps(dict(subject=subject, body=body),
+                                    ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
 def _legacy_key(ident: str, version: int) -> str:
@@ -59,8 +68,7 @@ class SubmittedDraft:
                 or not subject.strip() or len(subject) > 998 or '\r' in subject or '\n' in subject
                 or not isinstance(body, str) or not body.strip() or len(body) > 20000):
             raise ValueError('invalid_submission')
-        text_hash = hashlib.sha256(json.dumps(dict(subject=subject, body=body),
-            ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+        text_hash = _text_digest(subject, body)
         if row['sha256'] != text_hash:
             raise ValueError('submission_hash_mismatch')
         to, cc = send._addresses(row['to']), send._addresses(row['cc'])
@@ -95,11 +103,19 @@ class SubmittedDraft:
 
 
 @dataclass(frozen=True)
+class ClaimedRelease:
+    sha256: str
+    expires_at: datetime
+    attachments: tuple[ReplyAttachment, ...]
+
+
+@dataclass(frozen=True)
 class ManagedJob:
     draft: SubmittedDraft
     attempt: send.AttemptIdentity
     claim: str
     route: send.SendRoute
+    release: ClaimedRelease | None = None
 
 
 class Grant(Enum):
@@ -182,13 +198,32 @@ def _dispatch_managed(batch: ManagedBatch, settings: OutlookSettings, ports: sen
         # A missing grant reply may hide a committed fence, so retain the binding on any uncertainty.
         _save(path, dict(row, binding=dict(binding_id=prepared.binding_id,
                                           prepared_item_id=prepared.item_id, route=job.route.value)))
-        grant = batch.grant(job, prepared)
+        try:
+            grant = batch.grant(job, prepared)
+        except send.NotSubmitted:
+            _save(path, row)
+            raise
         if grant is Grant.REFUSED:
             _save(path, row)
         return grant is Grant.FRESH and (engine is None or engine.bind_attempt(job.attempt, prepared.binding_id))
 
     dispatch = send.ManagedDispatch(job.attempt, batch.routes.get(job.route), authorize)
-    result = send.send_submitted(job.draft, ports=ports, managed=dispatch)
+    with ExitStack() as cleanup:
+        draft = job.draft
+        release = job.release
+        if release and release.expires_at.timestamp() <= ports.now():
+            return send.Result(send.State.REFUSED, 'claim_expired')
+        try:
+            if engine is not None and release and release.attachments:
+                directory = Path(cleanup.enter_context(tempfile.TemporaryDirectory(
+                    prefix=job.attempt.attempt_id + '-', dir=path.parent.parent / 'staging')))
+                staged = engine.stage(job, release, directory, settings.attachment_max_bytes)
+                draft = replace(draft, mail=replace(draft.mail, attachments=staged))
+            result = send.send_submitted(draft, ports=ports, managed=dispatch)
+        except send.NotSubmitted as proof:
+            result = send.Result(send.State.NOT_SUBMITTED, str(proof))
+        except Refused as refusal:
+            return send.Result(send.State.REFUSED, str(refusal))
     if result.state is send.State.NOT_SUBMITTED:
         row = json.loads(path.read_text())
         failure = dict(reason=result.reason,
@@ -251,6 +286,83 @@ class Engine:
     def __init__(self, door: engine_mail.Door, owner: str, counts: dict[str, int], out: Path):
         self.door, self.owner, self.counts, self.out = door, owner, counts, out
 
+    def due_batches(self, settings: OutlookSettings, transport: send.ManagedTransport) -> Iterator[ManagedBatch]:
+        cursor = None
+        while True:
+            query = '?' + urlencode({'after': cursor}) if cursor else ''
+            reply = self.door('GET', '/jobs/reply-draft-releases' + query, None)
+            rows = reply.body.get('releases')
+            if reply.status != 200 or not isinstance(rows, list) or len(rows) > 100:
+                raise ValueError('release_list_unavailable')
+            for row in rows:
+                job = self.claim(row, settings)
+                if job:
+                    yield ManagedBatch(job.attempt.mailbox_user_id, (job,),
+                                       {send.SendRoute.SAVED_ITEM: transport}, self.grant)
+            after = reply.body.get('next_cursor')
+            if after is None:
+                return
+            if _uuid(after) <= (cursor or ''):
+                raise ValueError('outbox_cursor_repeated')
+            cursor = after
+
+    def claim(self, row: dict, settings: OutlookSettings) -> ManagedJob | None:
+        draft_id, version = _uuid(row['draft_id']), row['version']
+        if type(version) is not int or version < 1:
+            raise ValueError('invalid_release_version')
+        key = _legacy_key(draft_id, version)
+        path = managed_path(self.out, key)
+        if path.exists() and json.loads(path.read_text())['binding'] is not None:
+            return None
+        request = dict(idempotency_key=str(uuid.uuid4()), version=version)
+        reply = self.door('POST', f'/jobs/reply-drafts/{draft_id}/claim', json.dumps(request).encode())
+        if reply.status != 200:
+            if reply.error == 'reply_attachment_unavailable' and reply.status == 422:
+                self.counts['failed'] += 1
+            else:
+                self.counts['deferred'] += 1
+            return None
+        try:
+            return _claimed_job(reply.body, draft_id, version, settings)
+        except (KeyError, TypeError, ValueError):
+            self.counts['deferred'] += 1
+            return None
+
+    def stage(self, job: ManagedJob, release: ClaimedRelease, directory: Path,
+              max_bytes: int) -> tuple[send.Attachment, ...]:
+        if sum(entry['bytes'] for entry in release.attachments) > max_bytes:
+            raise send.NotSubmitted('reply_attachment_unavailable')
+        query = urlencode(dict(version=job.attempt.approved_revision, claim_token=job.claim))
+        attachments = []
+        for index, entry in enumerate(release.attachments):
+            path = f"/jobs/reply-drafts/{job.attempt.draft_id}/documents/{entry['document_id']}?{query}"
+            reply = self.door('GET', path, None)
+            if reply.status != 200:
+                if reply.status == 404 or (reply.status == 422 and reply.error == 'reply_attachment_unavailable'):
+                    raise send.NotSubmitted('reply_attachment_unavailable')
+                raise Refused('attachment_download_deferred')
+            folder = directory / str(index)
+            try:
+                folder.mkdir(mode=0o700)
+                local = stage_reply_attachment(folder, entry, reply.data, reply.content_type)
+            except (ValueError, OSError):
+                raise send.NotSubmitted('reply_attachment_unavailable') from None
+            attachments.append(send.Attachment(local, entry['sha256'], entry['bytes']))
+        return tuple(attachments)
+
+    def grant(self, job: ManagedJob, _prepared: send.PreparedMail) -> Grant:
+        release = job.release
+        assert release is not None
+        evidence: dict[str, object] = dict(claim_token=job.claim, manifest_sha256=release.sha256)
+        if release.attachments:
+            evidence['staged_attachments'] = release.attachments
+        reply, exact = self._attempt_post(job.attempt, 'dispatch', 'dispatch', evidence)
+        if reply.status == 422 and reply.error == 'reply_attachment_unavailable':
+            raise send.NotSubmitted('reply_attachment_unavailable')
+        if reply.status == 409 and reply.error == 'draft_changed':
+            return Grant.REFUSED
+        return Grant.FRESH if exact and reply.body.get('granted') is True else Grant.REPLAYED
+
     def approved(self) -> list:
         drafts, after, seen = [], None, set()
         while True:
@@ -276,7 +388,7 @@ class Engine:
             if _managed_row(self.out, draft, 'draft_id'):
                 continue
             if isinstance(draft, dict) and draft.get('document_ids'):
-                # Door 20 holds the files; fetching them is unbuilt, so the draft stays approved and unsent.
+                # Only the managed release contract authorizes fetching approved files.
                 self.counts['attachments_unsupported'] = self.counts.get('attachments_unsupported', 0) + 1
                 self.counts['failed'] += 1
                 continue
@@ -303,7 +415,7 @@ class Engine:
         raise Refused(reply.error)
 
     def _attempt_post(self, attempt: send.AttemptIdentity, action: str, key: str,
-                      evidence: dict[str, str]) -> tuple[engine_mail.Reply, bool]:
+                      evidence: Mapping[str, object]) -> tuple[engine_mail.Reply, bool]:
         identity = dict(draft_id=attempt.draft_id, version=attempt.approved_revision,
                         attempt_id=attempt.attempt_id)
         body = dict(idempotency_key=str(uuid.uuid5(uuid.UUID(attempt.attempt_id), key)),
@@ -331,6 +443,47 @@ class Engine:
                 _save(path, dict(row, failure_recorded=True))
             else:
                 self.counts['receipt_failed'] += 1
+
+
+def _uuid(value: str) -> str:
+    if not isinstance(value, str) or str(uuid.UUID(value)) != value:
+        raise ValueError('invalid_release_identity')
+    return value
+
+
+def _claimed_job(reply: dict, draft_id: str, version: int, settings: OutlookSettings) -> ManagedJob:
+    manifest = reply['manifest']
+    digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, ensure_ascii=False,
+                                      separators=(',', ':')).encode()).hexdigest()
+    if (digest != reply['manifest_sha256'] or manifest['draft_id'] != draft_id
+            or type(manifest['approved_revision']) is not int or manifest['approved_revision'] != version):
+        raise ValueError('release_manifest_mismatch')
+    expires_at = datetime.fromisoformat(reply['claim_expires_at'])
+    if expires_at.utcoffset() is None:
+        raise ValueError('invalid_claim_expiry')
+    documents = manifest['attachments']
+    if not isinstance(documents, list):
+        raise ValueError('invalid_release_attachments')
+    attachments = tuple(_manifest_attachment(entry) for entry in documents)
+    text = dict(subject=manifest['subject'], body=manifest['body'])
+    text_hash = _text_digest(**text)
+    draft = SubmittedDraft.parse(dict(proposal_id=draft_id, version=version, sha256=text_hash,
+                                     to=[manifest['to']], cc=[manifest['cc']], **text), settings)
+    claim = _uuid(reply['claim_token'])
+    reserved = reply['attempt_id']
+    attempt_id = _uuid(reserved) if reserved is not None else str(uuid.uuid5(uuid.UUID(draft.key), 'managed'))
+    attempt = send.AttemptIdentity(attempt_id, draft_id, version, _uuid(manifest['mailbox_user_id']))
+    return ManagedJob(draft, attempt, claim, send.SendRoute.SAVED_ITEM, ClaimedRelease(digest, expires_at, attachments))
+
+
+def _manifest_attachment(entry: dict) -> ReplyAttachment:
+    if (not isinstance(entry, dict) or set(entry) != {'document_id', 'name', 'content_type', 'bytes', 'sha256'}
+            or not all(isinstance(entry[key], str) and entry[key] for key in ('name', 'content_type', 'sha256'))
+            or not re.fullmatch(r'[a-f0-9]{64}', entry['sha256'])
+            or type(entry['bytes']) is not int or entry['bytes'] <= 0):
+        raise ValueError('invalid_release_attachment')
+    return ReplyAttachment(document_id=_uuid(entry['document_id']), name=entry['name'],
+                           content_type=entry['content_type'], bytes=entry['bytes'], sha256=entry['sha256'])
 
 
 def _record(book, path: Path, receipt: dict, counts: dict[str, int]) -> bool:
@@ -381,7 +534,7 @@ def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door |
         *, managed: ManagedBatch | None = None) -> dict[str, int]:
     """One fakeable run. Receipt failures never cause another Outlook send. With engine, door 22
     replaces the record layer's outbox-for-sender and record-email-sent. The managed ports
-    are only supplied by the synthetic runner until each route has an intake proof."""
+    stay disabled unless a transport is supplied with an exact Sent intake binding."""
     settings.require_service('outbox')
     if (send._addresses([settings.partner_cc]) != (settings.partner_cc,)
             or not settings.partner_cc or settings.partner_cc == settings.account):
@@ -401,17 +554,29 @@ def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door |
         except OSError:
             counts['deferred'] += 1
             return counts
+        batches: Iterator[ManagedBatch] = iter(())
         if managed is not None:
+            batches = iter((managed,))
+        elif isinstance(book, Engine) and ports.saved_item is not None:
+            staging = root / 'staging'
+            if staging.exists():
+                # The outbox lock excludes every other preparer using this directory.
+                shutil.rmtree(staging)
+            staging.mkdir(mode=0o700)
+            batches = book.due_batches(settings, ports.saved_item)
+        for batch in batches:
             with send.sender_lock(ports.out) as locked:
                 if not locked:
                     counts['deferred'] += 1
                     return counts
-                jobs = _register_managed(managed, settings, ports.out)
-            counts['deferred'] += len(managed.jobs) - len(jobs)
+                jobs = _register_managed(batch, settings, ports.out)
+            counts['deferred'] += len(batch.jobs) - len(jobs)
             for job in jobs:
-                result = _dispatch_managed(managed, settings, ports, job, book if isinstance(book, Engine) else None)
+                result = _dispatch_managed(batch, settings, ports, job, book if isinstance(book, Engine) else None)
                 if result.state in (send.State.NOT_IDLE, send.State.REFUSED):
                     counts['deferred'] += 1
+                if result.state is send.State.NOT_SUBMITTED:
+                    counts['failed'] += 1
         if isinstance(book, Engine):
             book.record_managed_failures(settings)
         pending = set()
@@ -561,7 +726,8 @@ def main() -> int:
         if settings.engine_outbox:
             if settings.engine_credentials is None:
                 raise ValueError('engine_credentials_required')
-            engine = engine_mail.connect(settings.engine_credentials, settings.owner)
+            engine = engine_mail.connect(settings.engine_credentials, settings.owner,
+                                         attachment_max_bytes=settings.attachment_max_bytes)
         counts = run(settings, send.default_ports(), engine)
         print('outlook-outbox ' + ' '.join(f'{key}={value}' for key, value in counts.items()))
         failed = bool(counts['failed'] or counts['receipt_failed'])

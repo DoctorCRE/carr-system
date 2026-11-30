@@ -6614,6 +6614,18 @@ class EngineMailTest(unittest.TestCase):
         lookalike = dict(exact, message_id='<lookalike@example.test>', sent_item_id='independent-copy',
                          binding_id=None, mailbox_user_id=None, sent_at='2026-10-20T14:00:00+00:00')
         write_db(self.fake.fixture, [exact, lookalike, exact])
+        with sqlite3.connect(self.fake.fixture) as con:
+            con.executescript("""
+                CREATE TABLE message_keys (message_id INTEGER, local_key INTEGER);
+                CREATE TABLE attachments (id INTEGER, message_key INTEGER, name TEXT, size INTEGER,
+                  content_type TEXT, content_id TEXT);
+                INSERT INTO message_keys VALUES (1,70),(2,71),(3,72);
+                INSERT INTO attachments VALUES
+                  (8,70,'Z plan.pdf',4096,'application/pdf',NULL),
+                  (9,70,'A plan.pdf',2048,'application/pdf',NULL);
+            """)
+        _, decoded, _ = intake._load(self.fake.fixture)
+        self.assertEqual([file['name'] for file in decoded[0]['attachments']], ['Z plan.pdf', 'A plan.pdf'])
         settings = replace(load_settings(self.home), engine_mail=True, engine_credentials=self.tmp / 'synthetic')
         with patch.object(intake, '__file__', str(self.repo / 'lib/outlook_intake.py')), \
                 patch.object(Path, 'home', return_value=self.home), \

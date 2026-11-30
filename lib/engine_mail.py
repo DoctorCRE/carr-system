@@ -26,6 +26,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -55,6 +56,8 @@ DEFAULT_LEAD_FIELDS = {'name': 'Name', 'email': 'Email', 'phone': 'Phone',
 class Reply:
     status: int
     body: dict
+    data: bytes | None = None
+    content_type: str | None = None
 
     @property
     def error(self) -> str:
@@ -91,7 +94,8 @@ def verdict(reply: Reply) -> str:
     return 'caller' if reply.status in (401, 403) or reply.error in CALLER else 'settled'
 
 
-def connect(credentials: Path, user: str | None = None, *, job: str = JOB) -> Door:
+def connect(credentials: Path, user: str | None = None, *, job: str = JOB,
+            attachment_max_bytes: int = 0) -> Door:
     """The /jobs entrance behind the Studio's Access service token."""
     info = os.stat(credentials)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
@@ -116,10 +120,13 @@ def connect(credentials: Path, user: str | None = None, *, job: str = JOB) -> Do
                                          headers={**headers, 'Content-Type': kind})
         try:
             with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+                if method == 'GET' and path.startswith('/jobs/reply-drafts/') and '/documents/' in path:
+                    return Reply(response.status, {}, response.read(attachment_max_bytes + 1),
+                                 response.headers.get('Content-Type'))
                 return Reply(response.status, _json(response.read()))
         except urllib.error.HTTPError as error:
             return Reply(error.code, _json(error.read()))
-        except OSError:
+        except (OSError, http.client.HTTPException):
             return Reply(0, {})
     return call
 
