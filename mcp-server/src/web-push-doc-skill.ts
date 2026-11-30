@@ -1,3 +1,4 @@
+// Validate and admit Doc skill push notifications.
 import { isKnownPartner } from "./partner-slugs.ts";
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
