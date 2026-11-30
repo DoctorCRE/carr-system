@@ -766,7 +766,7 @@ def _sent_timestamp(value: object) -> str | None:
     return instant[:19] + (match[1] or '') + instant[19:]
 
 
-def _sent_captures(mails: list[dict], settings: OutlookSettings, state: dict) -> bool:
+def _sent_captures(mails: list[dict], settings: OutlookSettings, engine: engine_mail.Mailbox) -> bool:
     rows = [m for m in mails if m['sent_folder'] and _capture_token(m['sent_item_id'])
             and (m['sender'] or '').lower() == settings.account.lower()]
     if not rows:
@@ -796,7 +796,7 @@ def _sent_captures(mails: list[dict], settings: OutlookSettings, state: dict) ->
         by_item[item].append((mail, mid, binding, sent_at))
         items_by_message[mid].add(item)
 
-    prior = state.get('sent_capture_ambiguity', {})
+    prior = engine.state.get('sent_capture_ambiguity', {})
     ambiguous_messages = set(prior.get('messages', ()))
     ambiguous_messages.update(mid for mid, items in items_by_message.items() if mid and len(items) > 1)
     ambiguous_bindings = set(prior.get('bindings', ()))
@@ -808,17 +808,21 @@ def _sent_captures(mails: list[dict], settings: OutlookSettings, state: dict) ->
         evidence = {(binding, sent_at) for _, _, binding, sent_at in observations}
         if len(messages) > 1 or len(evidence) > 1:
             ambiguous_items.add(item)
-        if None in messages or len(messages) != 1 or len(items_by_message[next(iter(messages))]) != 1:
+        if None in messages or len(messages) != 1:
             continue
         binding, sent_at = next(iter(evidence)) if len(evidence) == 1 else (None, None)
+        if item in ambiguous_items:
+            binding = None
         capture: engine_mail.SentCapture = dict(sent_item_id=item, binding_id=binding, sent_at=sent_at)
+        if len(items_by_message[next(iter(messages))]) > 1 and not engine.competing_sent_item(capture):
+            continue
         for mail, _, _, _ in observations:
             mail['sent_capture'] = capture
     changed = (len(ambiguous_messages) > len(prior.get('messages', ()))
                or len(ambiguous_bindings) > len(prior.get('bindings', ()))
                or len(ambiguous_items) > len(prior.get('items', ())))
     if changed:
-        state['sent_capture_ambiguity'] = {
+        engine.state['sent_capture_ambiguity'] = {
             'messages': sorted(ambiguous_messages), 'bindings': sorted(ambiguous_bindings),
             'items': sorted(ambiguous_items),
         }
@@ -1572,12 +1576,12 @@ class Run:
                     continue
                 self.lead_candidates.append((mail, leads.setdefault(mail['ident'], {'sent': mail['sent_unix']})))
         else:
-            for mid, request in self.engine.email_requests(since).items():
+            for request in self.engine.email_requests(since).values():
                 email = request['email']
                 addresses = [email['sender'], *(r['address'] for r in email['recipients'])]
                 matched = any(a in matcher.contact_rows and not _internal(a, self.settings.internal_domain)
                               for a in addresses)
-                (self.preview if matched else self.unverified)[mid] = request['happened_at']
+                (self.preview if matched else self.unverified)[email['message_id']] = request['happened_at']
 
     def emails(self, mails: list[dict], matcher: Matcher, since: int) -> None:
         if not self.engine:
@@ -2743,7 +2747,9 @@ def _process(out, ports, settings, state, signature, now, matcher, meta, mails, 
         _save(out, state)
         return Outcome('failed', 'calendar_decode_empty', work.counts)
 
-    if ports.engine and _sent_captures(mails, settings, state) and not dry_run:
+    work = Run(ports, state, now, out, settings, preview=dry_run,
+               catch_up_since=mail_since if catch_up else None)
+    if work.engine and _sent_captures(mails, settings, work.engine) and not dry_run:
         _save(out, state)
     if catch_up:
         selected = []
@@ -2758,8 +2764,6 @@ def _process(out, ports, settings, state, signature, now, matcher, meta, mails, 
         mails = selected
     mails = _best_copies(mails, state)
     state['hydration_check_at'] = int((now + REFRESH_INTERVAL).timestamp())
-    work = Run(ports, state, now, out, settings, preview=dry_run,
-               catch_up_since=mail_since if catch_up else None)
     work.counts['mail_rows_reusing_prior_identity'] = sum(bool(m.get('mail_rows_reusing_prior_identity')) for m in mails)
     work.counts.update({name: meta[name] for name in MAIL_STORE_COUNTERS})
     work.counts['decoder_alarm'] = alarm

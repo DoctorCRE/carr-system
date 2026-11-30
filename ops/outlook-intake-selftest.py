@@ -6744,6 +6744,27 @@ class EngineMailTest(unittest.TestCase):
         self.assertEqual(self.run_intake([exact, other]).state, 'succeeded')
         self.assertEqual(len(self.engine.posts(path)), 3)
 
+    def test_competing_sent_item_with_same_message_id_reports_the_already_posted_binding(self):
+        exact, capture = self.sent_fixture()
+        path = '/jobs/activities'
+        self.assertEqual(self.run_intake([exact]).state, 'succeeded')
+        [first] = self.engine.posts(path)
+        self.assertEqual(first['email']['sent_capture'], capture)
+
+        other = dict(exact, sent_item_id='other-sent-id')
+        self.engine.refuse.append((path, 503, 'unavailable'))
+        self.assertEqual(self.run_intake([exact, other]).reason, 'writes_failed')
+        _, second = self.engine.posts(path)
+        self.assertEqual(second['email'], {**first['email'], 'sent_capture': {
+            **capture, 'sent_item_id': 'other-sent-id',
+        }})
+        self.assertNotEqual(second['idempotency_key'], first['idempotency_key'])
+        self.assertEqual(self.run_intake([other]).state, 'succeeded')
+        self.assertEqual(self.engine.posts(path), [first, second, second])
+        self.assertEqual(len(self.engine.activities), 1)
+        self.assertEqual(self.run_intake([exact, other]).state, 'succeeded')
+        self.assertEqual(self.engine.posts(path), [first, second, second])
+
     def test_conflicting_message_ids_prevent_replay_of_a_staged_binding(self):
         exact, capture = self.sent_fixture()
         path = '/jobs/activities'
