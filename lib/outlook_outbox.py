@@ -4,8 +4,9 @@ The drafts and their delivery live in the record layer, or with engine_outbox se
 engine's door 22 ("Reply drafts and their delivery" in its docs/new-database.md). The sent copy
 then reaches the engine through intake's door 19, so nothing here logs the sent mail.
 """
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
+from enum import Enum
 import fcntl
 import hashlib
 import json
@@ -13,6 +14,7 @@ import logging
 import os
 import re
 from pathlib import Path
+from typing import Callable, Mapping
 from urllib.parse import urlencode
 import uuid
 
@@ -25,6 +27,14 @@ BEFORE_SEND = ('invalid_submission', 'submission_hash_mismatch', 'submission_rec
                'attachment_path_not_absolute', 'attachment_missing', 'attachment_outside_root',
                'attachment_not_regular_file', 'attachment_unreadable', 'attachments_too_large')
 NOT_PRESSED = frozenset(BEFORE_SEND + ('aborted_before_dispatch',))
+
+
+def _legacy_key(ident: str, version: int) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f'outlook-outbox|{ident}|{version}'))
+
+
+def managed_path(out: Path, key: str) -> Path:
+    return out / 'outbox' / 'managed' / f'{key}.json'
 
 
 @dataclass(frozen=True)
@@ -64,7 +74,7 @@ class SubmittedDraft:
 
     @property
     def key(self):
-        return str(uuid.uuid5(uuid.NAMESPACE_URL, f'outlook-outbox|{self.proposal_id}|{self.version}'))
+        return _legacy_key(self.proposal_id, self.version)
 
     def receipt(self, result: send.Result):
         args = dict(idempotency_key=self.key, proposal_id=self.proposal_id,
@@ -78,6 +88,94 @@ class SubmittedDraft:
         return dict(args, status='failed', reason=reason)
 
 
+@dataclass(frozen=True)
+class ManagedJob:
+    draft: SubmittedDraft
+    attempt: send.AttemptIdentity
+    claim: str
+    route: send.SendRoute
+
+
+class Grant(Enum):
+    FRESH = 'fresh'
+    REPLAYED = 'replayed'
+    REFUSED = 'refused'  # The claim service verified that it did not commit a fence.
+
+
+@dataclass(frozen=True)
+class ManagedBatch:
+    mailbox_user_id: str
+    jobs: tuple[ManagedJob, ...]
+    routes: Mapping[send.SendRoute, send.ManagedTransport]
+    grant: Callable[[ManagedJob, send.PreparedMail], Grant]
+
+
+def _profile(settings: OutlookSettings) -> dict[str, str]:
+    return dict(owner=settings.owner, account=settings.account)
+
+
+def managed_bindings(settings: OutlookSettings, out: Path) -> list[dict]:
+    bindings = []
+    for path in sorted((out / 'outbox' / 'managed').glob('*.json')):
+        row = json.loads(path.read_text())
+        if row['profile'] == _profile(settings) and row['binding'] is not None:
+            bindings.append(dict(row['attempt'], **row['binding']))
+    return bindings
+
+
+def _register_managed(batch: ManagedBatch, settings: OutlookSettings, out: Path) -> None:
+    for job in batch.jobs:
+        attempt, draft = job.attempt, job.draft
+        if (attempt.mailbox_user_id != batch.mailbox_user_id
+                or attempt.draft_id != draft.proposal_id or attempt.approved_revision != draft.version
+                or not job.claim.strip()):
+            raise ValueError('managed_claim_identity_mismatch')
+        for value in (attempt.attempt_id, attempt.draft_id, attempt.mailbox_user_id):
+            if str(uuid.UUID(value)) != value:
+                raise ValueError('managed_claim_identity_mismatch')
+        path = managed_path(out, draft.key)
+        if path.exists():
+            row = json.loads(path.read_text())
+            if (row['profile'], row['attempt']) != (_profile(settings), asdict(attempt)):
+                raise ValueError('managed_attempt_changed')
+        else:
+            path.parent.mkdir(exist_ok=True, mode=0o700)
+            _sync_directory(path.parent.parent)
+            _save(path, dict(profile=_profile(settings), attempt=asdict(attempt), binding=None))
+
+
+def _dispatch_managed(batch: ManagedBatch, settings: OutlookSettings, ports: send.Ports,
+                      job: ManagedJob) -> send.Result:
+    path = managed_path(ports.out, job.draft.key)
+    row = json.loads(path.read_text())
+    if row['binding'] is not None:
+        return send.Result(send.State.PRESSED_UNCONFIRMED, 'managed_attempt_pending')
+
+    def authorize(prepared: send.PreparedMail) -> bool:
+        if any(binding['mailbox_user_id'] == job.attempt.mailbox_user_id
+               and (binding['binding_id'] == prepared.binding_id or binding['prepared_item_id'] == prepared.item_id)
+               for binding in managed_bindings(settings, ports.out)):
+            return False
+        # A missing grant reply may hide a committed fence, so retain the binding on any uncertainty.
+        _save(path, dict(row, binding=dict(binding_id=prepared.binding_id,
+                                          prepared_item_id=prepared.item_id, route=job.route.value)))
+        grant = batch.grant(job, prepared)
+        if grant is Grant.REFUSED:
+            _save(path, row)
+        return grant is Grant.FRESH
+
+    dispatch = send.ManagedDispatch(job.attempt, batch.routes.get(job.route), authorize)
+    return send.send_submitted(job.draft, ports=ports, managed=dispatch)
+
+
+def _managed_row(out: Path, row, id_field: str) -> bool:
+    try:
+        key = _legacy_key(str(uuid.UUID(row[id_field])), row['version'])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    return managed_path(out, key).exists()
+
+
 class Refused(Exception):
     """The delivery record refused this receipt for good; it stays on disk to fence its draft."""
 
@@ -86,22 +184,23 @@ class RecordLayer:
     """Today's record-layer verbs."""
     cursor_file = 'reconcile-cursor'
 
-    def __init__(self, carr, owner: str):
-        self.carr, self.owner = carr, owner
+    def __init__(self, carr, owner: str, out: Path):
+        self.carr, self.owner, self.out = carr, owner, out
 
     def approved(self) -> list:
         box = self.carr('outbox-for-sender', {})
         if (box.get('schema_version') != 'email-outbox.v1' or box.get('owner') != self.owner
                 or not isinstance(box.get('drafts'), list)):
             raise ValueError('outbox_identity_or_schema_mismatch')
-        return box['drafts']
+        return [row for row in box['drafts'] if not _managed_row(self.out, row, 'proposal_id')]
 
     def unconfirmed(self, cursor: dict) -> tuple[list, dict]:
         late = self.carr('outbox-for-sender', dict(mode='reconcile', **cursor))
         if (late.get('schema_version') != 'email-outbox.v1' or late.get('owner') != self.owner
                 or not isinstance(late.get('drafts'), list) or len(late['drafts']) > 100):
             raise ValueError('reconciliation_identity_or_schema_mismatch')
-        return (late['drafts'] if late.get('mode') == 'reconcile' else [],
+        rows = [row for row in late['drafts'] if not _managed_row(self.out, row, 'proposal_id')]
+        return (rows if late.get('mode') == 'reconcile' else [],
                 dict(after=late['next_cursor']) if late.get('next_cursor') else {})
 
     def record(self, receipt: dict) -> None:
@@ -118,8 +217,8 @@ class Engine:
                        'database_refused_the_statement'})
     SUPERSEDED = frozenset({'draft_changed', 'version_conflict'})
 
-    def __init__(self, door: engine_mail.Door, owner: str, counts: dict[str, int]):
-        self.door, self.owner, self.counts = door, owner, counts
+    def __init__(self, door: engine_mail.Door, owner: str, counts: dict[str, int], out: Path):
+        self.door, self.owner, self.counts, self.out = door, owner, counts, out
 
     def approved(self) -> list:
         drafts, after, seen = [], None, set()
@@ -143,6 +242,8 @@ class Engine:
             raise ValueError('outbox_identity_or_schema_mismatch')
         rows = []
         for draft in drafts:
+            if _managed_row(self.out, draft, 'draft_id'):
+                continue
             if isinstance(draft, dict) and draft.get('document_ids'):
                 # Door 20 holds the files; fetching them is unbuilt, so the draft stays approved and unsent.
                 self.counts['attachments_unsupported'] = self.counts.get('attachments_unsupported', 0) + 1
@@ -204,22 +305,29 @@ def _save(path: Path, receipt: dict):
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temp, path)
-    fd = os.open(path.parent, os.O_RDONLY)
+    _sync_directory(path.parent)
+
+
+def _sync_directory(directory: Path):
+    fd = os.open(directory, os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
 
 
-def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door | None = None) -> dict[str, int]:
+def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door | None = None,
+        *, managed: ManagedBatch | None = None) -> dict[str, int]:
     """One fakeable run. Receipt failures never cause another Outlook send. With engine, door 22
-    replaces the record layer's outbox-for-sender and record-email-sent."""
+    replaces the record layer's outbox-for-sender and record-email-sent. The managed ports
+    are only supplied by the synthetic runner until each route has an intake proof."""
     settings.require_service('outbox')
     if (send._addresses([settings.partner_cc]) != (settings.partner_cc,)
             or not settings.partner_cc or settings.partner_cc == settings.account):
         raise ValueError('partner_copy_required')
     counts = dict(sent=0, failed=0, deferred=0, receipt_failed=0, compose_window_open=0, sent_unrecorded=0, quarantined=0, daily_cap_reached=0, daily_cap_escalated=0, recovery_blocked=0)
-    book = Engine(engine, settings.owner, counts) if engine else RecordLayer(ports.carr, settings.owner)
+    book = (Engine(engine, settings.owner, counts, ports.out) if engine
+            else RecordLayer(ports.carr, settings.owner, ports.out))
     ports.out.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(ports.out, 0o700)
     root = ports.out / 'outbox'
@@ -232,10 +340,22 @@ def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door |
         except OSError:
             counts['deferred'] += 1
             return counts
+        if managed is not None:
+            with send.sender_lock(ports.out) as locked:
+                if not locked:
+                    counts['deferred'] += 1
+                    return counts
+                _register_managed(managed, settings, ports.out)
+            for job in managed.jobs:
+                result = _dispatch_managed(managed, settings, ports, job)
+                if result.state in (send.State.NOT_IDLE, send.State.REFUSED):
+                    counts['deferred'] += 1
         pending = set()
         fenced_keys = set()
         for path in sorted(root.glob('*.json')):
             fenced_keys.add(path.stem)
+            if managed_path(ports.out, path.stem).exists():
+                continue
             try:
                 os.chmod(path, 0o600)
                 receipt = json.loads(path.read_text())
@@ -247,8 +367,7 @@ def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door |
                     raise ValueError('invalid_receipt')
                 ident = str(uuid.UUID(receipt['proposal_id']))
                 uuid.UUID(receipt['idempotency_key'])
-                expected_key = str(uuid.uuid5(uuid.NAMESPACE_URL,
-                    f"outlook-outbox|{ident}|{receipt['base_version']}"))
+                expected_key = _legacy_key(ident, receipt['base_version'])
                 if path.stem != expected_key or not re.fullmatch(r'[a-f0-9]{64}', receipt['sha256']):
                     raise ValueError('invalid_receipt_identity')
             except (ValueError, OSError, TypeError):
@@ -293,8 +412,8 @@ def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door |
                 _save(quarantined, dict(row_sha256=row_hash, reason='invalid_submission'))
                 counts['quarantined'] += 1
                 continue
-            key = str(uuid.uuid5(uuid.NAMESPACE_URL, f'outlook-outbox|{ident}|{version}'))
-            if key in fenced_keys:
+            key = _legacy_key(ident, version)
+            if key in fenced_keys or managed_path(ports.out, key).exists():
                 continue
             try:
                 draft = SubmittedDraft.parse(row, settings)

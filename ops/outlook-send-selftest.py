@@ -12,6 +12,7 @@ import logging
 import traceback
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import fcntl
 import json
 import plistlib
 import importlib.util
@@ -25,7 +26,7 @@ import tempfile
 import time
 import unittest
 import uuid
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1056,7 +1057,7 @@ class OutboxTests(unittest.TestCase):
 import json
 import runpy
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from lib import outlook_settings, outlook_runtime
 
 sys.path.insert(0, 'ops')
@@ -2529,6 +2530,229 @@ class AttachmentTests(unittest.TestCase):
         result = self.dispatch(mail, 'k7')
         self.assertEqual((result.state, result.reason), (State.FAILED, 'unscriptable_text'))
         self.assertEqual(self.scripts, [])
+
+
+class ManagedSendTests(unittest.TestCase):
+    setUp = OutboxTests.setUp
+    carr = OutboxTests.carr
+
+    def job(self, route='background', copy='confirmed', claim='initial'):
+        fixture = json.loads((ROOT / 'ops/fixtures/home-mail/send-outcomes.json').read_text())
+        attempt = send_mod.AttemptIdentity(**fixture['attempts'][copy])
+        self.draft = dict(self.draft, proposal_id=attempt.draft_id, version=attempt.approved_revision)
+        draft = self.worker.SubmittedDraft.parse(self.draft, self.settings)
+        return self.worker.ManagedJob(draft, attempt, claim, send_mod.SendRoute(route)), fixture
+
+    def run_managed(self, job, routes, grant, door=None):
+        batch = self.worker.ManagedBatch(job.attempt.mailbox_user_id, (job,), routes, grant)
+        return self.worker.run(self.settings, self.ports, door, managed=batch)
+
+    def bindings(self):
+        return self.worker.managed_bindings(self.settings, self.ports.out)
+
+    def transport(self, job, fixture, crash=None):
+        capture = fixture['capture']
+        prepared = send_mod.PreparedMail('synthetic-prepared-item', capture['binding_id'],
+                                         job.attempt.mailbox_user_id, job.draft.mail)
+
+        def prepare(mail, attempt):
+            self.assertEqual((mail, attempt), (job.draft.mail, job.attempt))
+            if crash == 'preparation':
+                raise InterruptedError('before binding')
+            return prepared
+
+        def submit(item):
+            self.assertEqual(item, prepared)
+            self.assertEqual(self.bindings(), [dict(vars(job.attempt), binding_id=item.binding_id,
+                                                     prepared_item_id=item.item_id, route=job.route.value)])
+            if crash == 'before-send':
+                raise InterruptedError('before Send')
+            self.sent.append(item.item_id)
+            self.mailbox.sent.append(dict(capture, binding_id=item.binding_id))
+            if crash == 'after-send':
+                raise InterruptedError('before receipt')
+
+        return send_mod.ManagedTransport(prepare, submit)
+
+    def test_route_crash_matrix_uses_the_same_binding_after_restart(self):
+        for route in ('background', 'foreground', 'saved-item'):
+            for crash in ('grant', 'before-send', 'after-send'):
+                with self.subTest(route=route, crash=crash):
+                    self.ports.out = self.settings.send_state / route / crash
+                    self.sent.clear()
+                    job, fixture = self.job(route)
+                    lookalike = dict(fixture['capture'], binding_id=None, sent_item_id='independent-copy',
+                                     subject=job.draft.mail.subject, body=job.draft.mail.body)
+                    foreign = dict(fixture['capture'], mailbox_user_id=str(uuid.UUID(int=42)))
+                    self.mailbox.sent = [lookalike, foreign]
+                    transport = self.transport(job, fixture, crash)
+                    grants = []
+
+                    def grant(request, binding):
+                        grants.append(request.claim)
+                        self.assertEqual(self.bindings()[0]['binding_id'], binding.binding_id)
+                        if crash == 'grant':
+                            raise InterruptedError('after the fence, before Send')
+                        return self.worker.Grant.FRESH
+
+                    transport = send_mod.ManagedTransport(Mock(wraps=transport.prepare), Mock(wraps=transport.submit))
+                    with self.assertRaises(InterruptedError):
+                        self.run_managed(job, {job.route: transport}, grant)
+                    at_crash = self.bindings()
+                    self.assertEqual(len(at_crash), 1)
+                    self.run_managed(replace(job, claim='replacement'), {job.route: transport}, grant)
+                    self.worker.run(self.settings, self.ports)
+                    self.assertEqual(grants, ['initial'])
+                    self.assertEqual(transport.prepare.call_count, 1)
+                    self.assertEqual(transport.submit.call_count, int(crash != 'grant'))
+                    self.assertEqual(self.bindings(), at_crash)
+                    captures = [row for row in self.mailbox.sent
+                                if row['mailbox_user_id'] == at_crash[0]['mailbox_user_id']
+                                and row['binding_id'] == at_crash[0]['binding_id']]
+                    if crash == 'after-send':
+                        self.assertEqual(self.sent, ['synthetic-prepared-item'])
+                        self.assertEqual(captures, [fixture['capture']])
+                    else:
+                        self.assertEqual(self.sent, [])
+                        self.assertEqual(captures, [])
+        self.assertNotIn('record-email-sent', [verb for verb, _ in self.calls])
+
+    def test_preparation_can_be_reclaimed_and_a_replayed_grant_never_sends(self):
+        job, fixture = self.job()
+        transport = self.transport(job, fixture, 'preparation')
+        grants = []
+
+        def grant(request, binding):
+            grants.append(request.claim)
+            return self.worker.Grant.REPLAYED
+
+        with self.assertRaises(InterruptedError):
+            self.run_managed(job, {job.route: transport}, grant)
+        self.assertEqual(self.bindings(), [])
+        fresh = replace(job, claim='replacement')
+        self.run_managed(fresh, {fresh.route: self.transport(fresh, fixture)}, grant)
+        self.run_managed(fresh, {fresh.route: self.transport(fresh, fixture)}, grant)
+        self.assertEqual(grants, ['replacement'])
+        self.assertEqual(self.sent, [])
+
+    def test_definitive_grant_refusal_allows_fresh_claim_but_keeps_legacy_fence(self):
+        job, fixture = self.job()
+        transport = self.transport(job, fixture)
+        self.run_managed(job, {job.route: transport}, lambda *_: self.worker.Grant.REFUSED)
+        self.assertEqual(self.bindings(), [])
+        self.assertEqual(send_mod.send_submitted(job.draft, ports=self.ports).state, State.REFUSED)
+        fresh = replace(job, claim='replacement')
+        self.run_managed(fresh, {fresh.route: self.transport(fresh, fixture)}, lambda *_: self.worker.Grant.FRESH)
+        self.assertEqual(self.sent, ['synthetic-prepared-item'])
+        self.assertEqual(self.mailbox.sent, [fixture['capture']])
+
+    def test_binding_write_failure_cannot_request_grant_or_send(self):
+        job, fixture = self.job()
+        save = self.worker._save
+
+        def fail_on_binding(path, row):
+            if row.get('binding') is not None:
+                raise OSError('binding storage unavailable')
+            save(path, row)
+
+        with patch.object(self.worker, '_save', fail_on_binding), self.assertRaises(OSError):
+            self.run_managed(job, {job.route: self.transport(job, fixture)}, self.fail)
+        self.assertEqual(self.bindings(), [])
+        self.assertEqual(self.sent, [])
+
+    def test_same_mailbox_cannot_bind_a_second_attempt_to_the_same_item_or_marker(self):
+        first, fixture = self.job()
+        self.run_managed(first, {first.route: self.transport(first, fixture)}, lambda *_: self.worker.Grant.REPLAYED)
+        second, _ = self.job(copy='pending')
+        transport = self.transport(second, fixture)
+        for changes in (dict(item_id='different-prepared-item'), dict(binding_id='different-marker')):
+            with self.subTest(changes=changes):
+                def prepare(mail, attempt):
+                    return replace(transport.prepare(mail, attempt), **changes)
+
+                self.run_managed(second, {second.route: replace(transport, prepare=prepare)}, self.fail)
+        self.assertEqual([row['attempt_id'] for row in self.bindings()], [first.attempt.attempt_id])
+        self.assertEqual(self.sent, [])
+
+    def test_disabled_route_and_attachment_never_prepare_or_grant(self):
+        job, _ = self.job('foreground', 'pending')
+        unexpected = self.fail
+        self.run_managed(job, {send_mod.SendRoute.BACKGROUND: send_mod.ManagedTransport(unexpected, unexpected)},
+                         unexpected)
+        job, _ = self.job('saved-item', 'failed')
+        mail = replace(job.draft.mail, attachments=(send_mod.Attachment(Path('/synthetic.pdf'), 'f' * 64, 1),))
+        job = replace(job, draft=replace(job.draft, mail=mail))
+        self.run_managed(job, {job.route: send_mod.ManagedTransport(unexpected, unexpected)}, unexpected)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.bindings(), [])
+
+    def test_wrong_mailbox_or_prepared_content_never_requests_grant(self):
+        job, fixture = self.job()
+        for wrong in (dict(mailbox_user_id='foreign-mailbox'), dict(binding_id=''),
+                      dict(mail=replace(job.draft.mail, body='Different synthetic content.'))):
+            with self.subTest(field=next(iter(wrong))):
+                transport = self.transport(job, fixture)
+                invalid = lambda mail, attempt: replace(transport.prepare(mail, attempt), **wrong)
+                self.run_managed(job, {job.route: send_mod.ManagedTransport(invalid, self.fail)}, self.fail)
+        self.assertEqual(self.bindings(), [])
+        self.assertEqual(self.sent, [])
+
+    def test_drained_mailboxes_keep_cached_batches_and_receipts_fenced_on_restart(self):
+        for engine in (False, True):
+            for owner, account, copy in (('joe', ACCOUNT, 'confirmed'),
+                                         ('dell', 'other@example.test', 'pending')):
+                with self.subTest(engine=engine, owner=owner):
+                    self.settings = replace(self.settings, owner=owner, account=account)
+                    self.ports.out = Path(self.tmp) / str(engine) / owner
+                    self.calls.clear()
+                    self.ports.carr = self.carr
+                    job, _ = self.job(copy=copy)
+                    if owner == 'dell':
+                        job = replace(job, attempt=replace(job.attempt, mailbox_user_id=str(uuid.UUID(int=42))))
+                    record = self.carr
+
+                    def carr(verb, args):
+                        response = record(verb, args)
+                        if verb == 'outbox-for-sender':
+                            response['owner'] = owner
+                        return response
+
+                    self.ports.carr = carr
+                    row = dict(self.draft, draft_id=job.attempt.draft_id, document_ids=[])
+                    door = FakeReplyDoor(owner, row) if engine else None
+                    root = self.ports.out / 'outbox'
+                    root.mkdir(parents=True)
+                    receipt_file = root / f'{job.draft.key}.json'
+                    receipt_file.write_text(json.dumps(job.draft.receipt(send_mod.Result(
+                        State.DONE, 'confirmed_in_mailbox', sent_item_id='legacy-observation', sent_at='synthetic'))))
+                    with (root / 'lock').open('a') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        self.assertEqual(self.run_managed(job, {}, self.fail, door)['deferred'], 1)
+                    self.run_managed(job, {}, self.fail, door)
+                    book = (self.worker.Engine(door, owner, {}, self.ports.out) if door
+                            else self.worker.RecordLayer(carr, owner, self.ports.out))
+                    self.assertEqual(book.approved(), [])
+                    self.worker.run(self.settings, self.ports, door)
+                    self.assertEqual(send_mod.send_submitted(job.draft, ports=self.ports).state, State.REFUSED)
+                    self.assertTrue(receipt_file.exists())
+                    self.assertEqual(self.sent, [])
+                    self.assertNotIn('record-email-sent', [verb for verb, _ in self.calls])
+                    if door:
+                        self.assertEqual(door.deliveries(), [])
+
+    def test_fenced_legacy_attempt_stays_pending_and_other_profile_can_dispatch(self):
+        job, fixture = self.job()
+        self.ports.out.mkdir()
+        ledger = send_mod.Ledger(self.ports.out / send_mod.LEDGER)
+        ledger.append(job.draft.key, 'send', 'pressing', send_mod.fingerprint(job.draft.mail), NOW)
+        self.run_managed(job, {job.route: self.transport(job, fixture)}, self.fail)
+        self.assertEqual(self.bindings(), [])
+        self.assertEqual(self.sent, [])
+        self.ports.out = Path(self.tmp) / 'other-profile'
+        self.settings = replace(self.settings, owner='dell', account='other@example.test')
+        door = FakeReplyDoor('dell', dict(self.draft, draft_id=job.attempt.draft_id, document_ids=[]))
+        self.worker.run(self.settings, self.ports, door)
+        self.assertEqual(self.sent, [job.draft.mail])
 
 
 if __name__ == '__main__':
