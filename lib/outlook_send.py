@@ -13,6 +13,7 @@ set. The ledger records their sha256 inside the fingerprint, never their names.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -60,6 +61,7 @@ class State(Enum):
     ALREADY_IN_MAILBOX = 'already_in_mailbox'
     FIELD_MISMATCH = 'field_mismatch'
     NOT_IDLE = 'not_idle'
+    NOT_SUBMITTED = 'not_submitted'
     FAILED = 'failed'
     REFUSED = 'refused'
 
@@ -105,6 +107,47 @@ class Mail:
     @property
     def recipients(self) -> tuple[str, ...]:
         return self.to + self.cc + self.bcc
+
+
+class SendRoute(Enum):
+    BACKGROUND = 'background'  # Accessibility click on the compose Send button.
+    FOREGROUND = 'foreground'  # Draft > Send in the foreground compose window.
+    SAVED_ITEM = 'saved-item'  # AppleScript send of the prepared outgoing message.
+
+
+@dataclass(frozen=True)
+class AttemptIdentity:
+    attempt_id: str
+    draft_id: str
+    approved_revision: int
+    mailbox_user_id: str
+
+
+@dataclass(frozen=True)
+class PreparedMail:
+    item_id: str
+    binding_id: str
+    mailbox_user_id: str
+    mail: Mail
+
+
+@dataclass(frozen=True)
+class ManagedTransport:
+    """One proven route. Prepare must read back the marker that Sent intake will observe."""
+
+    prepare: Callable[[Mail, AttemptIdentity], PreparedMail]
+    submit: Callable[[PreparedMail], None]
+
+
+class NotSubmitted(Exception):
+    """A route verified that Outlook never submitted this attempt."""
+
+
+@dataclass(frozen=True)
+class ManagedDispatch:
+    attempt: AttemptIdentity
+    transport: ManagedTransport | None
+    authorize: Callable[[PreparedMail], bool]
 
 
 @dataclass(frozen=True)
@@ -399,14 +442,8 @@ def _confirm_dispatch(item: Mail | Event) -> bool:
         return False
 
 
-def _write_transport(item: Mail | Event, key: str, ports: Ports, record: str | None = None,
-                     *, send_requested: bool = False, submitted: bool = False) -> Result:
-    """Send one mail or save one event, at most once per key and per mailbox match."""
-    if not isinstance(key, str) or not key.strip():
-        raise ValueError('idempotency_key is required')
-    if isinstance(item, Mail) and item.attachments and not submitted:
-        return Result(State.REFUSED, 'attachments_require_submission')
-    out = ports.out
+@contextmanager
+def sender_lock(out: Path):
     out.mkdir(parents=True, exist_ok=True)
     os.chmod(out, 0o700)
     with open(out / 'lock', 'a') as lock:
@@ -414,8 +451,22 @@ def _write_transport(item: Mail | Event, key: str, ports: Ports, record: str | N
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
+            yield False
+        else:
+            yield True
+
+
+def _write_transport(item: Mail | Event, key: str, ports: Ports, record: str | None = None,
+                     *, send_requested: bool = False, submitted: bool = False) -> Result:
+    """Send one mail or save one event, at most once per key and per mailbox match."""
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError('idempotency_key is required')
+    if isinstance(item, Mail) and item.attachments and not submitted:
+        return Result(State.REFUSED, 'attachments_require_submission')
+    with sender_lock(ports.out) as locked:
+        if not locked:
             return Result(State.FAILED, 'another_write_running')
-        result = _write(item, key, ports, Ledger(out / LEDGER), send_requested, submitted)
+        result = _write(item, key, ports, Ledger(ports.out / LEDGER), send_requested, submitted)
     if result.state is State.DONE and not submitted:
         result = replace(result, logged=_log_matches(item, key, record, ports, result.sent_item_id))
         if 'log_failed' in result.logged:
@@ -425,14 +476,12 @@ def _write_transport(item: Mail | Event, key: str, ports: Ports, record: str | N
 
 def reconcile_submitted(draft, *, ports: Ports) -> Result:
     """Read Sent evidence only. Missing ledger can never enter dispatch."""
-    ports.out.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(ports.out, 0o700)
-    with open(ports.out / 'lock', 'a') as lock:
-        os.chmod(ports.out / 'lock', 0o600)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+    from lib.outlook_outbox import managed_path
+    with sender_lock(ports.out) as locked:
+        if not locked:
             return Result(State.PRESSED_UNCONFIRMED, 'another_write_running')
+        if managed_path(ports.out, draft.key).exists():
+            return Result(State.PRESSED_UNCONFIRMED, 'managed_revision')
         ledger = Ledger(ports.out / LEDGER)
         if not ledger.states(draft.key):
             return Result(State.PRESSED_UNCONFIRMED, 'reconciliation_ledger_missing')
@@ -465,6 +514,9 @@ def _reconcile(item: Mail, key: str, ports: Ports, ledger: Ledger) -> Result:
 
 def _write(item: Mail | Event, key: str, ports: Ports, ledger: Ledger, send_requested: bool,
            submitted: bool = False) -> Result:
+    from lib.outlook_outbox import managed_path
+    if submitted and managed_path(ports.out, key).exists():
+        return Result(State.REFUSED, 'managed_revision')
     if submitted and isinstance(item, Mail) and ledger.states(key):
         return _reconcile(item, key, ports, ledger)
     if send_requested and (ledger.states(key) or ledger.contains_item(fingerprint(item),
@@ -1114,7 +1166,47 @@ def partner_copied(mail: Mail, settings) -> bool:
             and settings.partner_cc != settings.account and mail.cc == (settings.partner_cc,))
 
 
-def send_submitted(draft, *, ports: Ports) -> Result:
+def _send_managed(mail: Mail, key: str, ports: Ports, dispatch: ManagedDispatch) -> Result:
+    transport = dispatch.transport
+    if mail.attachments or transport is None:
+        return Result(State.REFUSED, 'managed_route_disabled')
+    with sender_lock(ports.out) as locked:
+        if not locked:
+            return Result(State.NOT_IDLE, 'another_write_running')
+        ledger = Ledger(ports.out / LEDGER)
+        if ledger.states(key):
+            return Result(State.PRESSED_UNCONFIRMED, 'legacy_attempt_unresolved')
+        refused = _send_refusal(mail, ports, ledger)
+        if refused:
+            return Result(State.REFUSED, refused)
+        idle = ports.idle_seconds()
+        if idle is None or idle < IDLE_SECONDS:
+            return Result(State.NOT_IDLE, 'user_active')
+        try:
+            prepared = transport.prepare(mail, dispatch.attempt)
+        except NotSubmitted as proof:
+            return Result(State.NOT_SUBMITTED, str(proof))
+        except (TimeoutError, subprocess.TimeoutExpired):
+            return Result(State.REFUSED, 'managed_preparation_timeout')
+        if (prepared.mailbox_user_id != dispatch.attempt.mailbox_user_id or prepared.mail != mail
+                or not prepared.item_id.strip() or not prepared.binding_id.strip()):
+            return Result(State.REFUSED, 'prepared_binding_unverified')
+        idle = ports.idle_seconds()
+        if idle is None or idle < IDLE_SECONDS:
+            return Result(State.NOT_IDLE, 'user_active')
+        if not dispatch.authorize(prepared):
+            return Result(State.PRESSED_UNCONFIRMED, 'managed_send_not_granted')
+        ledger.append(dispatch.attempt.attempt_id, 'send', 'pressing', fingerprint(mail), ports.now())
+        try:
+            transport.submit(prepared)
+        except NotSubmitted as proof:
+            return Result(State.NOT_SUBMITTED, str(proof))
+        except (TimeoutError, subprocess.TimeoutExpired):
+            return Result(State.PRESSED_UNCONFIRMED, 'managed_submit_timeout')
+        return Result(State.PRESSED_UNCONFIRMED, 'awaiting_intake')
+
+
+def send_submitted(draft, *, ports: Ports, managed: ManagedDispatch | None = None) -> Result:
     """Dispatch a validated partner submission (outlook_outbox.SubmittedDraft), retaining all transport
     safeguards. Submitted mail skips the native confirmation dialog: the partner's submit is the approval.
     Attachments come only from the draft, which refuses them until the record binds approved files."""
@@ -1123,6 +1215,8 @@ def send_submitted(draft, *, ports: Ports) -> Result:
         return Result(State.REFUSED, 'submission_required')
     if not partner_copied(draft.mail, load_settings()):
         return Result(State.REFUSED, 'partner_copy_required')
+    if managed is not None:
+        return _send_managed(draft.mail, draft.key, ports, managed)
     return _write_transport(draft.mail, draft.key, ports, send_requested=True, submitted=True)
 
 

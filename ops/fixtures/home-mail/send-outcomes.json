@@ -1,0 +1,36 @@
+{
+	"card_id": "00000000-0000-4000-8000-000000001000",
+	"attempts": {
+		"confirmed": {
+			"draft_id": "00000000-0000-4000-8000-000000001001",
+			"attempt_id": "00000000-0000-4000-8000-000000001011",
+			"approved_revision": 2,
+			"mailbox_user_id": "00000000-0000-4000-8000-000000001100"
+		},
+		"pending": {
+			"draft_id": "00000000-0000-4000-8000-000000001002",
+			"attempt_id": "00000000-0000-4000-8000-000000001012",
+			"approved_revision": 2,
+			"mailbox_user_id": "00000000-0000-4000-8000-000000001100"
+		},
+		"failed": {
+			"draft_id": "00000000-0000-4000-8000-000000001003",
+			"attempt_id": "00000000-0000-4000-8000-000000001013",
+			"approved_revision": 2,
+			"mailbox_user_id": "00000000-0000-4000-8000-000000001100"
+		}
+	},
+	"capture": {
+		"mailbox_user_id": "00000000-0000-4000-8000-000000001100",
+		"binding_id": "sample-binding-1011",
+		"sent_item_id": "sample-sent-item-1011",
+		"sent_at": null,
+		"email_activity_id": "00000000-0000-4000-8000-000000001021"
+	},
+	"confirmed_at": "2026-01-02T12:02:00.000Z",
+	"failure": {
+		"reason": "Outlook refused the send before submission",
+		"failed_at": "2026-01-02T12:01:00.000Z"
+	},
+	"retry_attempt_id": "00000000-0000-4000-8000-000000001014"
+}
