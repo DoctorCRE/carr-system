@@ -185,10 +185,17 @@ def _dispatch_managed(batch: ManagedBatch, settings: OutlookSettings, ports: sen
         if not row.get('failure_recorded') and 'claim_token' in failure and failure['claim_token'] != job.claim:
             _save(path, dict(row, failure=dict(failure, claim_token=job.claim)))
         return send.Result(send.State.NOT_SUBMITTED, failure['reason'])
-    if row['binding'] is not None:
+    release = job.release
+    if row['binding'] is not None and (engine is None or release is None):
         return send.Result(send.State.PRESSED_UNCONFIRMED, 'managed_attempt_pending')
     if os.path.lexists(_receipt_path(ports.out, job.draft.key)):
         return send.Result(send.State.PRESSED_UNCONFIRMED, 'legacy_attempt_unresolved')
+    if release and release.expires_at.timestamp() <= ports.now():
+        return send.Result(send.State.REFUSED, 'claim_expired')
+    if row['binding'] is not None:
+        # The Engine writer only issues a new claim if the revision has no dispatch fence.
+        row = dict(row, binding=None)
+        _save(path, row)
 
     def authorize(prepared: send.PreparedMail) -> bool:
         if any(binding['mailbox_user_id'] == job.attempt.mailbox_user_id
@@ -210,9 +217,6 @@ def _dispatch_managed(batch: ManagedBatch, settings: OutlookSettings, ports: sen
     dispatch = send.ManagedDispatch(job.attempt, batch.routes.get(job.route), authorize)
     with ExitStack() as cleanup:
         draft = job.draft
-        release = job.release
-        if release and release.expires_at.timestamp() <= ports.now():
-            return send.Result(send.State.REFUSED, 'claim_expired')
         try:
             if engine is not None and release and release.attachments:
                 directory = Path(cleanup.enter_context(tempfile.TemporaryDirectory(
@@ -310,10 +314,6 @@ class Engine:
         draft_id, version = _uuid(row['draft_id']), row['version']
         if type(version) is not int or version < 1:
             raise ValueError('invalid_release_version')
-        key = _legacy_key(draft_id, version)
-        path = managed_path(self.out, key)
-        if path.exists() and json.loads(path.read_text())['binding'] is not None:
-            return None
         request = dict(idempotency_key=str(uuid.uuid4()), version=version)
         reply = self.door('POST', f'/jobs/reply-drafts/{draft_id}/claim', json.dumps(request).encode())
         if reply.status != 200:

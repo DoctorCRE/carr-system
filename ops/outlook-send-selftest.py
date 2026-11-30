@@ -3040,8 +3040,10 @@ class DueReleaseTests(unittest.TestCase):
         self.order, self.requests, self.prepared = [], [], []
         self.available, self.fenced, self.partial = True, False, False
         self.outcome, self.download_fault, self.submit_fault = 'pending', None, None
+        self.dispatch_fault = None
         self.stale, self.bad_hash, self.pin = False, False, None
         self.lease_seconds = 300
+        self.claim_expires_at = self.ports.now()
         self.token = str(uuid.UUID(int=200))
         self.legacy = FakeReplyDoor('joe')
 
@@ -3058,7 +3060,8 @@ class DueReleaseTests(unittest.TestCase):
         self.requests.append((method, path, request))
         if split.path == '/jobs/reply-draft-releases':
             releases = ([dict(draft_id=self.approved.draft.proposal_id, version=self.version)]
-                        if self.available and not self.fenced and self.outcome == 'pending' else [])
+                        if (self.available and not self.fenced and self.outcome == 'pending'
+                            and self.ports.now() >= self.claim_expires_at) else [])
             return self.reply(200, dict(releases=releases, next_cursor=None))
         if split.path in ('/jobs/leads/sources', '/jobs/calendar/agenda'):
             return self.reply(200, {'senders': []} if method == 'GET' else {'observed_at': request['observed_at']})
@@ -3076,13 +3079,16 @@ class DueReleaseTests(unittest.TestCase):
         if action == 'claim':
             self.assertEqual(request['version'], self.version)
             self.assertEqual(set(request), {'idempotency_key', 'version'})
+            if self.fenced or self.ports.now() < self.claim_expires_at:
+                return self.reply(409, dict(error='draft_changed', version=self.version))
+            self.claim_expires_at = self.ports.now() + self.lease_seconds
             manifest = self.manifest()
             digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, ensure_ascii=False,
                                               separators=(',', ':')).encode()).hexdigest()
             self.digest = digest
             return self.reply(200, dict(manifest=manifest, manifest_sha256='a' * 64 if self.bad_hash else digest,
                                         claim_token=self.token, attempt_id=self.pin,
-                                        claim_expires_at=datetime.fromtimestamp(self.ports.now() + self.lease_seconds,
+                                        claim_expires_at=datetime.fromtimestamp(self.claim_expires_at,
                                                                                  timezone.utc).isoformat()))
         if action == 'documents':
             self.assertEqual(parse_qs(split.query), {'version': [str(self.version)], 'claim_token': [self.token]})
@@ -3103,8 +3109,12 @@ class DueReleaseTests(unittest.TestCase):
             self.assertEqual(request['claim_token'], self.token)
             if self.stale:
                 return self.reply(409, dict(error='draft_changed', version=self.version))
+            if self.dispatch_fault == 'before_commit':
+                return self.reply(0, {})
             self.order.append(('dispatch', self.version))
             self.fenced = True
+            if self.dispatch_fault == 'after_commit':
+                return self.reply(0, {})
             return self.reply(200, {**identity, 'granted': True})
         if action == 'binding':
             self.assertTrue(self.fenced)
@@ -3118,6 +3128,7 @@ class DueReleaseTests(unittest.TestCase):
             self.assertIn('failed_at', request)
             self.failure_attempt = request['attempt_id']
             self.outcome = 'failed'
+            self.claim_expires_at = self.ports.now()
             return self.reply(200, {**identity, 'outcome': 'failed'})
         self.fail(path)
 
@@ -3127,7 +3138,8 @@ class DueReleaseTests(unittest.TestCase):
         self.order.append(('save', self.version))
         if self.partial:
             mail = replace(mail, attachments=mail.attachments[:-1])
-        prepared = send_mod.PreparedMail(f'synthetic-saved-{self.version}', f'synthetic-marker-{self.version}',
+        prepared = send_mod.PreparedMail(f'synthetic-saved-{len(self.prepared)}',
+                                         f'synthetic-marker-{len(self.prepared)}',
                                          attempt.mailbox_user_id, mail)
         self.prepared.append(prepared)
         return prepared
@@ -3207,6 +3219,7 @@ class DueReleaseTests(unittest.TestCase):
         self.run_due()
         self.assertEqual(self.order, [])
         self.bad_hash, self.lease_seconds = False, -1
+        self.clock.t = self.claim_expires_at
         self.run_due()
         self.assertEqual(self.order, [])
         self.stale, self.lease_seconds = True, 300
@@ -3215,8 +3228,65 @@ class DueReleaseTests(unittest.TestCase):
         self.assertEqual(self.sent, [])
         self.assertEqual(self.outcome, 'pending')
         self.stale, self.token = False, str(uuid.UUID(int=201))
+        self.clock.t = self.claim_expires_at
         self.run_due()
         self.assertEqual(len(self.sent), 1)
+
+    def test_lost_dispatch_before_commit_reprepares_after_claim_expires(self):
+        self.dispatch_fault = 'before_commit'
+        initial_token = self.token
+        self.run_due()
+        [old_item] = self.prepared
+        self.assertEqual(self.sent, [])
+        self.assertFalse(self.fenced)
+        self.assertEqual(self.outcome, 'pending')
+        [binding] = self.worker.managed_bindings(self.settings, self.ports.out)
+        self.assertEqual(binding['binding_id'], old_item.binding_id)
+
+        self.dispatch_fault, self.token = None, str(uuid.UUID(int=201))
+        self.clock.t = self.claim_expires_at
+        self.run_due()
+        self.run_due()
+        self.assertEqual(self.order, [('download', 0), ('download', 1), ('save', self.version),
+                                     ('download', 0), ('download', 1), ('save', self.version),
+                                     ('dispatch', self.version), ('bind', self.version)])
+        self.assertEqual([request['claim_token'] for _, path, request in self.requests
+                          if path.endswith('/dispatch')], [initial_token, self.token])
+        [item] = self.sent
+        self.assertEqual(item, self.prepared[-1])
+        self.assertNotEqual(item.binding_id, old_item.binding_id)
+        [binding] = self.worker.managed_bindings(self.settings, self.ports.out)
+        self.assertEqual(binding['binding_id'], item.binding_id)
+        self.assertTrue(all(not a.path.exists() for attempt in self.prepared for a in attempt.mail.attachments))
+
+    def test_lost_dispatch_response_after_commit_keeps_binding_pending(self):
+        self.dispatch_fault = 'after_commit'
+        self.run_due()
+        self.assertTrue(self.fenced)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.outcome, 'pending')
+        before = self.worker.managed_bindings(self.settings, self.ports.out)
+        self.assertEqual([binding['binding_id'] for binding in before], [self.prepared[0].binding_id])
+
+        self.clock.t = self.claim_expires_at
+        self.run_due()
+        self.assertEqual(sum(path.endswith('/claim') for _, path, _ in self.requests), 1)
+
+        current_door = self.door
+
+        def stale_due_list(method, path, body):
+            if path == '/jobs/reply-draft-releases':
+                return self.reply(200, dict(releases=[dict(draft_id=self.approved.draft.proposal_id,
+                                                           version=self.version)], next_cursor=None))
+            return current_door(method, path, body)
+
+        with patch.object(self, 'door', stale_due_list):
+            self.assertEqual(self.run_due()['deferred'], 1)
+        self.assertEqual(sum(path.endswith('/claim') for _, path, _ in self.requests), 2)
+        self.assertEqual(self.worker.managed_bindings(self.settings, self.ports.out), before)
+        self.assertEqual(len(self.prepared), 1)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.outcome, 'pending')
 
     def test_lost_send_result_and_ambiguous_intake_stay_pending(self):
         self.submit_fault = TimeoutError()
