@@ -13,11 +13,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from lib import outlook_attachments as att
+from lib import engine_mail, outlook_attachments as att
 from lib.outlook_research_cache import select_paths
 
 PDF = b'%PDF-1.7\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n'
@@ -294,6 +295,40 @@ class CacheSelectionTest(unittest.TestCase):
           (8, 101, '~/Files/S0/1/Attachments/1/../../escape.pdf');
         ''')
         self.assertEqual(select_paths(db, 10), {'~/Files/S0/1/Attachments/1/test.pdf'})
+
+
+class ReplyAttachmentTest(unittest.TestCase):
+    def test_engine_document_download_preserves_binary_response_and_bounds_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            credentials = Path(directory) / 'test.env'
+            credentials.touch(mode=0o600)
+            response = Mock(status=200, headers={'Content-Type': 'application/pdf'})
+            response.read.return_value = PDF
+            with patch.object(engine_mail, 'read_env_file', return_value={
+                'ENGINE_URL': 'https://engine.example.test', 'ENGINE_ACCESS_CLIENT_ID': 'fixture-client',
+                'ENGINE_ACCESS_CLIENT_SECRET': 'fixture-secret',
+            }), patch.object(engine_mail.urllib.request, 'urlopen') as urlopen:
+                urlopen.return_value.__enter__.return_value = response
+                door = engine_mail.connect(credentials, 'joe', attachment_max_bytes=len(PDF))
+                path = ('/jobs/reply-drafts/00000000-0000-0000-0000-000000000001'
+                        '/documents/00000000-0000-0000-0000-000000000002?version=2&claim_token=sample')
+                reply = door('GET', path, None)
+            self.assertEqual(reply, engine_mail.Reply(200, {}, PDF, 'application/pdf'))
+            response.read.assert_called_once_with(len(PDF) + 1)
+            self.assertEqual(urlopen.call_args.args[0].get_header('Engine-for-user'), 'joe')
+
+    def test_approved_name_and_exact_bytes_are_staged_privately(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory)
+            entry = dict(document_id='00000000-0000-0000-0000-000000000001', name='Approved plan.pdf',
+                         content_type='application/pdf', bytes=len(PDF), sha256=hashlib.sha256(PDF).hexdigest())
+            path = att.stage_reply_attachment(dest, entry, PDF, 'application/pdf')
+            self.assertEqual(path.name, 'Approved plan.pdf')
+            self.assertEqual(path.read_bytes(), PDF)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            with self.assertRaises(ValueError):
+                att.stage_reply_attachment(dest, {**entry, 'name': '../escaped.pdf'}, PDF, 'application/pdf')
+            self.assertEqual(list(dest.iterdir()), [path])
 
 
 if __name__ == '__main__':

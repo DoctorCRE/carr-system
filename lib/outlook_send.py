@@ -133,7 +133,7 @@ class PreparedMail:
 
 @dataclass(frozen=True)
 class ManagedTransport:
-    """One proven route. Prepare must read back the marker that Sent intake will observe."""
+    """Prepare saves and reads back the draft, including ordered attachments and the Sent marker."""
 
     prepare: Callable[[Mail, AttemptIdentity], PreparedMail]
     submit: Callable[[PreparedMail], None]
@@ -213,6 +213,7 @@ class Ports:
     close_seconds: float = 30
     confirm_seconds: float = 300
     poll_seconds: float = 20
+    saved_item: ManagedTransport | None = None
 
 
 class UiFailure(Exception):
@@ -1168,7 +1169,7 @@ def partner_copied(mail: Mail, settings) -> bool:
 
 def _send_managed(mail: Mail, key: str, ports: Ports, dispatch: ManagedDispatch) -> Result:
     transport = dispatch.transport
-    if mail.attachments or transport is None:
+    if transport is None:
         return Result(State.REFUSED, 'managed_route_disabled')
     with sender_lock(ports.out) as locked:
         if not locked:
@@ -1188,14 +1189,19 @@ def _send_managed(mail: Mail, key: str, ports: Ports, dispatch: ManagedDispatch)
             return Result(State.NOT_SUBMITTED, str(proof))
         except (TimeoutError, subprocess.TimeoutExpired):
             return Result(State.REFUSED, 'managed_preparation_timeout')
+        if mail.attachments and prepared.mail.attachments != mail.attachments:
+            return Result(State.NOT_SUBMITTED, 'reply_attachment_unavailable')
         if (prepared.mailbox_user_id != dispatch.attempt.mailbox_user_id or prepared.mail != mail
                 or not prepared.item_id.strip() or not prepared.binding_id.strip()):
             return Result(State.REFUSED, 'prepared_binding_unverified')
         idle = ports.idle_seconds()
         if idle is None or idle < IDLE_SECONDS:
             return Result(State.NOT_IDLE, 'user_active')
-        if not dispatch.authorize(prepared):
-            return Result(State.PRESSED_UNCONFIRMED, 'managed_send_not_granted')
+        try:
+            if not dispatch.authorize(prepared):
+                return Result(State.PRESSED_UNCONFIRMED, 'managed_send_not_granted')
+        except NotSubmitted as proof:
+            return Result(State.NOT_SUBMITTED, str(proof))
         ledger.append(dispatch.attempt.attempt_id, 'send', 'pressing', fingerprint(mail), ports.now())
         try:
             transport.submit(prepared)
@@ -1209,7 +1215,7 @@ def _send_managed(mail: Mail, key: str, ports: Ports, dispatch: ManagedDispatch)
 def send_submitted(draft, *, ports: Ports, managed: ManagedDispatch | None = None) -> Result:
     """Dispatch a validated partner submission (outlook_outbox.SubmittedDraft), retaining all transport
     safeguards. Submitted mail skips the native confirmation dialog: the partner's submit is the approval.
-    Attachments come only from the draft, which refuses them until the record binds approved files."""
+    Attachments come only from the validated submission or its frozen release."""
     from lib.outlook_outbox import SubmittedDraft  # the outbox imports this module
     if not isinstance(draft, SubmittedDraft):
         return Result(State.REFUSED, 'submission_required')

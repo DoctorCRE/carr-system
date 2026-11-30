@@ -13,6 +13,7 @@ import traceback
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
 import json
 import plistlib
 import importlib.util
@@ -2675,15 +2676,10 @@ class ManagedSendTests(unittest.TestCase):
         self.assertEqual([row['attempt_id'] for row in self.bindings()], [first.attempt.attempt_id])
         self.assertEqual(self.sent, [])
 
-    def test_disabled_route_and_attachment_never_prepare_or_grant(self):
+    def test_disabled_route_never_prepares_or_grants(self):
         job, _ = self.job('foreground', 'pending')
-        unexpected = self.fail
-        self.run_managed(job, {send_mod.SendRoute.BACKGROUND: send_mod.ManagedTransport(unexpected, unexpected)},
-                         unexpected)
-        job, _ = self.job('saved-item', 'failed')
-        mail = replace(job.draft.mail, attachments=(send_mod.Attachment(Path('/synthetic.pdf'), 'f' * 64, 1),))
-        job = replace(job, draft=replace(job.draft, mail=mail))
-        self.run_managed(job, {job.route: send_mod.ManagedTransport(unexpected, unexpected)}, unexpected)
+        transport = send_mod.ManagedTransport(self.fail, self.fail)
+        self.run_managed(job, {send_mod.SendRoute.BACKGROUND: transport}, self.fail)
         self.assertEqual(self.sent, [])
         self.assertEqual(self.bindings(), [])
 
@@ -2885,6 +2881,19 @@ class ManagedRetryTests(unittest.TestCase):
                                'Diagnostic-Code: smtp; 550 5.7.520 Message rejected')
             rows.append(row)
         support['write_db'](case.fake.fixture, rows)
+        attachments = [(index, file.path.name, file.size) for index, (item, _, marker) in enumerate(messages, 1)
+                       if marker for file in item.mail.attachments]
+        if attachments:
+            with sqlite3.connect(case.fake.fixture) as store:
+                store.executescript("""
+                    CREATE TABLE message_keys (message_id INTEGER, local_key INTEGER);
+                    CREATE TABLE attachments (id INTEGER PRIMARY KEY, message_key INTEGER, name TEXT,
+                      size INTEGER, content_type TEXT, content_id TEXT);
+                """)
+                store.executemany('INSERT INTO message_keys VALUES (?,?)',
+                                  [(index, index) for index in sorted({record[0] for record in attachments})])
+                store.executemany("INSERT INTO attachments VALUES (NULL, ?, ?, ?, 'application/pdf', NULL)",
+                                  attachments)
         with patch.object(intake, '__file__', str(case.repo / 'lib/outlook_intake.py')), \
                 patch.object(Path, 'home', return_value=case.home), \
                 patch.object(intake, 'load_settings', return_value=settings), \
@@ -3009,6 +3018,298 @@ class ManagedRetryTests(unittest.TestCase):
         self.assertEqual(door.failures(), [])
         self.assertIsNone(door.retry(job, fixture['retry_attempt_id']))
 
+
+class DueReleaseTests(unittest.TestCase):
+    carr = OutboxTests.carr
+    job = ManagedSendTests.job
+    observe = ManagedRetryTests.observe
+
+    def setUp(self):
+        OutboxTests.setUp(self)
+        from lib.engine_mail import Reply
+        self.reply = Reply
+        self.settings = replace(self.settings, attachment_max_bytes=1000)
+        self.approved, _ = self.job('saved-item')
+        self.version = self.approved.draft.version
+        self.files = [b'second by name', b'first by name']
+        self.documents = [
+            dict(document_id=str(uuid.UUID(int=i)), name=name, content_type='application/pdf',
+                 bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+            for i, (name, data) in enumerate(zip(('Z plan.pdf', 'A plan.pdf'), self.files), 101)
+        ]
+        self.order, self.requests, self.prepared = [], [], []
+        self.available, self.fenced, self.partial = True, False, False
+        self.outcome, self.download_fault, self.submit_fault = 'pending', None, None
+        self.dispatch_fault = None
+        self.stale, self.bad_hash, self.pin = False, False, None
+        self.lease_seconds = 300
+        self.claim_expires_at = self.ports.now()
+        self.token = str(uuid.UUID(int=200))
+        self.legacy = FakeReplyDoor('joe')
+
+    def manifest(self):
+        mail = self.approved.draft.mail
+        return dict(draft_id=self.approved.draft.proposal_id, approved_revision=self.version,
+                    mailbox_user_id=self.approved.attempt.mailbox_user_id,
+                    subject=mail.subject, body=mail.body, to=mail.to[0], cc=mail.cc[0],
+                    attachments=self.documents)
+
+    def door(self, method, path, body):
+        split = urlsplit(path)
+        request = json.loads(body) if body else None
+        self.requests.append((method, path, request))
+        if split.path == '/jobs/reply-draft-releases':
+            releases = ([dict(draft_id=self.approved.draft.proposal_id, version=self.version)]
+                        if (self.available and not self.fenced and self.outcome == 'pending'
+                            and self.ports.now() >= self.claim_expires_at) else [])
+            return self.reply(200, dict(releases=releases, next_cursor=None))
+        if split.path in ('/jobs/leads/sources', '/jobs/calendar/agenda'):
+            return self.reply(200, {'senders': []} if method == 'GET' else {'observed_at': request['observed_at']})
+        if split.path == '/jobs/filed-emails':
+            return self.reply(200, {'emails': []})
+        if split.path == '/jobs/activities':
+            capture = request['email']['sent_capture']
+            if capture['binding_id'] == self.binding:
+                self.outcome = 'confirmed_sent'
+            return self.reply(201, {'activity_id': str(uuid.UUID(int=93)), 'existing': False,
+                                    'about': [], 'unmatched': []})
+        if split.path == '/jobs/reply-drafts':
+            return self.legacy(method, path, body)
+        action = split.path.split('/')[4]
+        if action == 'claim':
+            self.assertEqual(request['version'], self.version)
+            self.assertEqual(set(request), {'idempotency_key', 'version'})
+            if self.fenced or self.ports.now() < self.claim_expires_at:
+                return self.reply(409, dict(error='draft_changed', version=self.version))
+            self.claim_expires_at = self.ports.now() + self.lease_seconds
+            manifest = self.manifest()
+            digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, ensure_ascii=False,
+                                              separators=(',', ':')).encode()).hexdigest()
+            self.digest = digest
+            return self.reply(200, dict(manifest=manifest, manifest_sha256='a' * 64 if self.bad_hash else digest,
+                                        claim_token=self.token, attempt_id=self.pin,
+                                        claim_expires_at=datetime.fromtimestamp(self.claim_expires_at,
+                                                                                 timezone.utc).isoformat()))
+        if action == 'documents':
+            self.assertEqual(parse_qs(split.query), {'version': [str(self.version)], 'claim_token': [self.token]})
+            index = [doc['document_id'] for doc in self.documents].index(split.path.split('/')[-1])
+            self.order.append(('download', index))
+            if index == 1 and self.download_fault is not None:
+                return self.download_fault
+            return self.reply(200, {}, data=self.files[index], content_type='application/pdf')
+        identity = dict(draft_id=self.approved.draft.proposal_id, version=self.version,
+                        attempt_id=request['attempt_id'])
+        self.assertEqual(request['version'], self.version)
+        if self.pin is not None:
+            self.assertEqual(request['attempt_id'], self.pin)
+        if action == 'dispatch':
+            self.assertEqual(self.order[-1], ('save', self.version))
+            self.assertEqual(request['staged_attachments'], self.documents)
+            self.assertEqual(request['manifest_sha256'], self.digest)
+            self.assertEqual(request['claim_token'], self.token)
+            if self.stale:
+                return self.reply(409, dict(error='draft_changed', version=self.version))
+            if self.dispatch_fault == 'before_commit':
+                return self.reply(0, {})
+            self.order.append(('dispatch', self.version))
+            self.fenced = True
+            if self.dispatch_fault == 'after_commit':
+                return self.reply(0, {})
+            return self.reply(200, {**identity, 'granted': True})
+        if action == 'binding':
+            self.assertTrue(self.fenced)
+            self.binding = request['binding_id']
+            self.order.append(('bind', self.version))
+            return self.reply(200, {**identity, 'binding_id': self.binding})
+        if action == 'failure':
+            self.assertEqual(request['kind'], 'not_submitted')
+            self.assertEqual(request['reason'], 'reply_attachment_unavailable')
+            self.assertEqual(request['claim_token'], self.token)
+            self.assertIn('failed_at', request)
+            self.failure_attempt = request['attempt_id']
+            self.outcome = 'failed'
+            self.claim_expires_at = self.ports.now()
+            return self.reply(200, {**identity, 'outcome': 'failed'})
+        self.fail(path)
+
+    def prepare(self, mail, attempt):
+        self.assertEqual([(a.path.name, a.path.read_bytes()) for a in mail.attachments],
+                         list(zip((doc['name'] for doc in self.documents), self.files)))
+        self.order.append(('save', self.version))
+        if self.partial:
+            mail = replace(mail, attachments=mail.attachments[:-1])
+        prepared = send_mod.PreparedMail(f'synthetic-saved-{len(self.prepared)}',
+                                         f'synthetic-marker-{len(self.prepared)}',
+                                         attempt.mailbox_user_id, mail)
+        self.prepared.append(prepared)
+        return prepared
+
+    def submit(self, item):
+        self.assertEqual(item, self.prepared[-1])
+        self.assertEqual(self.order[-1], ('bind', self.version))
+        self.sent.append(item)
+        if self.submit_fault:
+            raise self.submit_fault
+
+    def run_due(self):
+        ports = replace(self.ports, saved_item=send_mod.ManagedTransport(self.prepare, self.submit))
+        return self.worker.run(self.settings, ports, self.door)
+
+    def test_default_runner_does_not_claim_managed_releases(self):
+        self.worker.run(self.settings, self.ports, self.door)
+        self.assertEqual(self.requests, [
+            ('GET', '/jobs/reply-drafts?limit=100', None),
+            ('GET', '/jobs/reply-drafts?unconfirmed=true&limit=100', None),
+        ])
+        self.assertEqual(self.sent, [])
+
+    def test_scheduled_send_saves_all_files_in_order_before_dispatch_and_send(self):
+        self.available = False
+        self.run_due()
+        self.assertEqual(self.order, [])
+        self.assertEqual(self.sent, [])
+        staged = self.ports.out / 'outbox' / 'staging' / 'abandoned-preparation'
+        staged.mkdir()
+        (staged / 'abandoned.pdf').write_bytes(b'abandoned synthetic file')
+        self.available = True
+        self.run_due()
+        self.assertFalse(staged.exists())
+        self.assertEqual(self.order, [('download', 0), ('download', 1), ('save', self.version),
+                                     ('dispatch', self.version), ('bind', self.version)])
+        [item] = self.sent
+        self.assertEqual(self.outcome, 'pending')
+        self.assertTrue(all(not a.path.exists() for a in item.mail.attachments))
+        self.run_due()
+        self.assertEqual(self.sent, [item])
+
+    def test_partial_save_is_failed_and_send_again_restarts_with_the_full_order(self):
+        self.partial = True
+        self.run_due()
+        self.assertEqual(self.outcome, 'failed')
+        self.assertEqual(self.sent, [])
+        self.assertFalse(self.fenced)
+        self.version += 1
+        self.outcome, self.partial = 'pending', False
+        self.pin = str(uuid.UUID(int=300))
+        self.assertNotEqual(self.pin, self.failure_attempt)
+        self.run_due()
+        self.assertEqual(self.order[-5:], [('download', 0), ('download', 1), ('save', self.version),
+                                          ('dispatch', self.version), ('bind', self.version)])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_missing_changed_wrong_size_and_wrong_type_never_save_or_send(self):
+        faults = (self.reply(422, {'error': 'reply_attachment_unavailable'}),
+                  self.reply(404, {'error': 'not_found'}),
+                  self.reply(200, {}, data=b'wrong by name', content_type='application/pdf'),
+                  self.reply(200, {}, data=self.files[1] + b'!', content_type='application/pdf'),
+                  self.reply(200, {}, data=self.files[1], content_type='text/plain'))
+        for fault in faults:
+            with self.subTest(status=fault.status, data=fault.data, content_type=fault.content_type):
+                self.download_fault = fault
+                self.run_due()
+                self.assertEqual(self.outcome, 'failed')
+                self.assertFalse(self.fenced)
+                self.assertEqual(self.prepared, [])
+                self.assertEqual(self.sent, [])
+                self.outcome = 'pending'
+                self.version += 1
+
+    def test_wrong_manifest_and_stale_claim_never_send_and_reclaim_can_prepare_again(self):
+        self.bad_hash = True
+        self.run_due()
+        self.assertEqual(self.order, [])
+        self.bad_hash, self.lease_seconds = False, -1
+        self.clock.t = self.claim_expires_at
+        self.run_due()
+        self.assertEqual(self.order, [])
+        self.stale, self.lease_seconds = True, 300
+        self.run_due()
+        self.assertEqual(self.order, [('download', 0), ('download', 1), ('save', self.version)])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.outcome, 'pending')
+        self.stale, self.token = False, str(uuid.UUID(int=201))
+        self.clock.t = self.claim_expires_at
+        self.run_due()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_lost_dispatch_before_commit_reprepares_after_claim_expires(self):
+        self.dispatch_fault = 'before_commit'
+        initial_token = self.token
+        self.run_due()
+        [old_item] = self.prepared
+        self.assertEqual(self.sent, [])
+        self.assertFalse(self.fenced)
+        self.assertEqual(self.outcome, 'pending')
+        [binding] = self.worker.managed_bindings(self.settings, self.ports.out)
+        self.assertEqual(binding['binding_id'], old_item.binding_id)
+
+        self.dispatch_fault, self.token = None, str(uuid.UUID(int=201))
+        self.clock.t = self.claim_expires_at
+        self.run_due()
+        self.run_due()
+        self.assertEqual(self.order, [('download', 0), ('download', 1), ('save', self.version),
+                                     ('download', 0), ('download', 1), ('save', self.version),
+                                     ('dispatch', self.version), ('bind', self.version)])
+        self.assertEqual([request['claim_token'] for _, path, request in self.requests
+                          if path.endswith('/dispatch')], [initial_token, self.token])
+        [item] = self.sent
+        self.assertEqual(item, self.prepared[-1])
+        self.assertNotEqual(item.binding_id, old_item.binding_id)
+        [binding] = self.worker.managed_bindings(self.settings, self.ports.out)
+        self.assertEqual(binding['binding_id'], item.binding_id)
+        self.assertTrue(all(not a.path.exists() for attempt in self.prepared for a in attempt.mail.attachments))
+
+    def test_lost_dispatch_response_after_commit_keeps_binding_pending(self):
+        self.dispatch_fault = 'after_commit'
+        self.run_due()
+        self.assertTrue(self.fenced)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.outcome, 'pending')
+        before = self.worker.managed_bindings(self.settings, self.ports.out)
+        self.assertEqual([binding['binding_id'] for binding in before], [self.prepared[0].binding_id])
+
+        self.clock.t = self.claim_expires_at
+        self.run_due()
+        self.assertEqual(sum(path.endswith('/claim') for _, path, _ in self.requests), 1)
+
+        current_door = self.door
+
+        def stale_due_list(method, path, body):
+            if path == '/jobs/reply-draft-releases':
+                return self.reply(200, dict(releases=[dict(draft_id=self.approved.draft.proposal_id,
+                                                           version=self.version)], next_cursor=None))
+            return current_door(method, path, body)
+
+        with patch.object(self, 'door', stale_due_list):
+            self.assertEqual(self.run_due()['deferred'], 1)
+        self.assertEqual(sum(path.endswith('/claim') for _, path, _ in self.requests), 2)
+        self.assertEqual(self.worker.managed_bindings(self.settings, self.ports.out), before)
+        self.assertEqual(len(self.prepared), 1)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.outcome, 'pending')
+
+    def test_lost_send_result_and_ambiguous_intake_stay_pending(self):
+        self.submit_fault = TimeoutError()
+        self.run_due()
+        self.run_due()
+        [item] = self.sent
+        self.assertEqual(self.outcome, 'pending')
+        self.observe(self.door, [(item, 'ambiguous-one', item.binding_id),
+                                 (item, 'ambiguous-two', item.binding_id)])
+        self.assertEqual(self.outcome, 'pending')
+
+    def test_process_crash_after_send_does_not_send_again_on_restart(self):
+        self.submit_fault = InterruptedError('crashed after Outlook Send')
+        with self.assertRaises(InterruptedError):
+            self.run_due()
+        self.run_due()
+        [item] = self.sent
+        self.assertEqual(self.outcome, 'pending')
+        self.observe(self.door, [(item, 'exact-copy-after-crash', item.binding_id)])
+        self.assertEqual(self.outcome, 'confirmed_sent')
+        self.observe(self.door, [(item, 'exact-copy-after-crash', item.binding_id)])
+        self.assertEqual(self.outcome, 'confirmed_sent')
+        self.assertEqual(self.sent, [item])
 
 if __name__ == '__main__':
     unittest.main()

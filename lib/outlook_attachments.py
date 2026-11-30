@@ -27,6 +27,7 @@ import re
 import sqlite3
 import stat
 import sys
+from typing import TypedDict
 import zipfile
 
 CAP = 25 * 1024 * 1024
@@ -39,6 +40,27 @@ DEAL_TYPES = {'pdf': 'application/pdf',
               'ole': 'application/x-ole-storage'}
 CACHE_PATH = re.compile(r'~/Files/S0/(\d+)/Attachments/(\d+)/([^/\\]+)')
 OOXML = (('word/', 'docx'), ('xl/', 'xlsx'), ('ppt/', 'pptx'))
+
+
+class ReplyAttachment(TypedDict):
+    document_id: str
+    name: str
+    content_type: str
+    bytes: int
+    sha256: str
+
+
+def stage_reply_attachment(directory: Path, entry: ReplyAttachment, data: bytes | None,
+                           content_type: str | None) -> Path:
+    name = entry['name']
+    if (name in ('', '.', '..') or any(c in name for c in ('/', ':', chr(92), chr(0)))
+            or data is None or len(data) != entry['bytes'] or content_type != entry['content_type']
+            or hashlib.sha256(data).hexdigest() != entry['sha256']):
+        raise ValueError('reply_attachment_unavailable')
+    path = directory / name
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as file:
+        file.write(data)
+    return path
 
 
 def detect(data: bytes) -> str | None:
