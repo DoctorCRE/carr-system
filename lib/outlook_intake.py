@@ -801,24 +801,27 @@ def _sent_captures(mails: list[dict], settings: OutlookSettings, state: dict) ->
     ambiguous_messages.update(mid for mid, items in items_by_message.items() if mid and len(items) > 1)
     ambiguous_bindings = set(prior.get('bindings', ()))
     ambiguous_bindings.update(binding for binding, items in items_by_binding.items() if len(items) > 1)
-    changed = (len(ambiguous_messages) > len(prior.get('messages', ()))
-               or len(ambiguous_bindings) > len(prior.get('bindings', ())))
-    if changed:
-        state['sent_capture_ambiguity'] = {
-            'messages': sorted(ambiguous_messages), 'bindings': sorted(ambiguous_bindings),
-        }
+    ambiguous_items = set(prior.get('items', ()))
 
     for item, observations in by_item.items():
         messages = {mid for _, mid, _, _ in observations}
+        evidence = {(binding, sent_at) for _, _, binding, sent_at in observations}
+        if len(messages) > 1 or len(evidence) > 1:
+            ambiguous_items.add(item)
         if None in messages or len(messages) != 1 or len(items_by_message[next(iter(messages))]) != 1:
             continue
-        evidence = {(binding, sent_at) for _, _, binding, sent_at in observations}
         binding, sent_at = next(iter(evidence)) if len(evidence) == 1 else (None, None)
-        if binding in ambiguous_bindings or not messages.isdisjoint(ambiguous_messages):
-            binding = None
         capture: engine_mail.SentCapture = dict(sent_item_id=item, binding_id=binding, sent_at=sent_at)
         for mail, _, _, _ in observations:
             mail['sent_capture'] = capture
+    changed = (len(ambiguous_messages) > len(prior.get('messages', ()))
+               or len(ambiguous_bindings) > len(prior.get('bindings', ()))
+               or len(ambiguous_items) > len(prior.get('items', ())))
+    if changed:
+        state['sent_capture_ambiguity'] = {
+            'messages': sorted(ambiguous_messages), 'bindings': sorted(ambiguous_bindings),
+            'items': sorted(ambiguous_items),
+        }
     return changed
 
 

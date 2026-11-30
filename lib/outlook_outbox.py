@@ -39,6 +39,10 @@ def managed_path(out: Path, key: str) -> Path:
     return out / 'outbox' / 'managed' / f'{key}.json'
 
 
+def _receipt_path(out: Path, key: str) -> Path:
+    return out / 'outbox' / f'{key}.json'
+
+
 @dataclass(frozen=True)
 class SubmittedDraft:
     proposal_id: str
@@ -167,6 +171,8 @@ def _dispatch_managed(batch: ManagedBatch, settings: OutlookSettings, ports: sen
         return send.Result(send.State.NOT_SUBMITTED, failure['reason'])
     if row['binding'] is not None:
         return send.Result(send.State.PRESSED_UNCONFIRMED, 'managed_attempt_pending')
+    if os.path.lexists(_receipt_path(ports.out, job.draft.key)):
+        return send.Result(send.State.PRESSED_UNCONFIRMED, 'legacy_attempt_unresolved')
 
     def authorize(prepared: send.PreparedMail) -> bool:
         if any(binding['mailbox_user_id'] == job.attempt.mailbox_user_id
@@ -507,7 +513,7 @@ def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door |
                 receipt = draft.receipt(result)
                 key = draft.key
                 counts[receipt['status']] += 1
-            path = root / f'{key}.json'
+            path = _receipt_path(ports.out, key)
             _save(path, receipt)
             _record(book, path, receipt, counts)
         cursor_path = root / book.cursor_file
@@ -522,7 +528,7 @@ def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door |
                 if result.state is not send.State.DONE:
                     continue
                 receipt = draft.receipt(result)
-                path = root / f'{draft.key}.json'
+                path = _receipt_path(ports.out, draft.key)
                 _save(path, receipt)
             except Exception:
                 counts['receipt_failed'] += 1

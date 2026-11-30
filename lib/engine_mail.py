@@ -154,6 +154,11 @@ class Mailbox:
         self.emails: dict[str, dict] = book['emails']
         self.files: dict[str, dict] = book['files']
         self.notes: dict[str, dict] = book.setdefault('notes', {})
+        self.posted_sent_items: dict[str, str] = book.get('posted_sent_items', {})
+        if 'posted_sent_items' not in book:
+            book['posted_sent_items'] = self.posted_sent_items
+            for entry in self.emails.values():
+                self._remember_sent_item(entry)
         self.offers: dict[str, tuple] = {}
         self.filed: list[dict] = []
 
@@ -227,13 +232,29 @@ class Mailbox:
     def sent_activity_key(self, message_id: str, capture: SentCapture) -> str:
         return self.key(message_id, 'activity-sent', json.dumps(capture, sort_keys=True))
 
-    def _stage_emails(self) -> None:
+    def _remember_sent_item(self, entry: dict) -> None:
+        capture: SentCapture | None = entry['request']['email'].get('sent_capture') if 'request' in entry else None
+        if capture and capture['binding_id'] is not None and entry.get('outcome') in ('stored', 'existing'):
+            self.posted_sent_items.setdefault(capture['binding_id'], capture['sent_item_id'])
+
+    def _stage_emails(self, binding_allowed: Callable[[str, SentCapture], bool]) -> None:
         for message_id, (ready, _, sent, inbound, activity) in self.offers.items():
             entry = self.emails.setdefault(message_id, {'sent': sent, 'seen': self.at})
             capture: SentCapture | None = activity['email'].get('sent_capture')
+            if capture and capture['binding_id'] is not None and not binding_allowed(message_id, capture):
+                capture = {**capture, 'binding_id': None}
+                activity = {**activity, 'email': {**activity['email'], 'sent_capture': capture}}
             if request := entry.get('request'):
-                if request['kind'] == 'email' and capture is not None and 'sent_capture' not in request['email']:
-                    # The ordinary request may already have committed under its original key.
+                before: SentCapture | None = request['email'].get('sent_capture')
+                if request['kind'] == 'email' and capture is not None and (
+                        before is None or (
+                            before['binding_id'] is None and capture['binding_id'] is not None
+                            and before['sent_item_id'] == capture['sent_item_id']
+                            and (before['sent_at'] is None or capture['sent_at'] in (None, before['sent_at']))
+                        )):
+                    if before is not None and capture['sent_at'] is None:
+                        capture = {**capture, 'sent_at': before['sent_at']}
+                    # The earlier request may already have committed under its original key.
                     entry.update(request={**request, 'idempotency_key': self.sent_activity_key(message_id, capture),
                                           'email': {**request['email'], 'sent_capture': capture}})
                     entry.pop('outcome', None)
@@ -257,15 +278,26 @@ class Mailbox:
                     entry['send_lead_split'] = True
 
     def email_requests(self, since: int | None) -> dict[str, dict]:
-        self._stage_emails()
         ambiguity = self.state.get('sent_capture_ambiguity', {})
-        messages, bindings = set(ambiguity.get('messages', ())), set(ambiguity.get('bindings', ()))
-        if messages or bindings:
+        messages = set(ambiguity.get('messages', ()))
+        bindings = set(ambiguity.get('bindings', ()))
+        items = set(ambiguity.get('items', ()))
+
+        def binding_allowed(mid: str, capture: SentCapture) -> bool:
+            binding = capture['binding_id']
+            if binding is None or mid in messages or capture['sent_item_id'] in items:
+                return False
+            # A distinct, verified item can report a conflict against evidence the Engine accepted.
+            posted = self.posted_sent_items.get(binding)
+            return binding not in bindings or (posted is not None and posted != capture['sent_item_id'])
+
+        self._stage_emails(binding_allowed)
+        if messages or bindings or items:
             for mid, entry in self.emails.items():
                 request = entry.get('request', {})
                 capture: SentCapture | None = request.get('email', {}).get('sent_capture')
                 if ('outcome' in entry or not capture or capture['binding_id'] is None
-                        or (mid not in messages and capture['binding_id'] not in bindings)):
+                        or binding_allowed(mid, capture)):
                     continue
                 unbound: SentCapture = {**capture, 'binding_id': None}
                 entry['request'] = {**request, 'idempotency_key': self.sent_activity_key(mid, unbound),
@@ -299,6 +331,7 @@ class Mailbox:
                            'happened_at': request['happened_at'], 'email': request['email']}
                 entry['request'] = request
             self.answer(entry, self.post('/jobs/activities', request), 'emails')
+            self._remember_sent_item(entry)
         self.save()
 
     def upload(self, source: str, data: bytes, name: str, message_id: str | None, deal_id: str) -> str:

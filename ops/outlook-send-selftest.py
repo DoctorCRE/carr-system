@@ -2755,6 +2755,26 @@ class ManagedSendTests(unittest.TestCase):
         self.worker.run(self.settings, self.ports, door)
         self.assertEqual(self.sent, [job.draft.mail])
 
+    def test_saved_legacy_receipt_fences_managed_send_without_sender_ledger(self):
+        job, fixture = self.job()
+        root = self.ports.out / 'outbox'
+        root.mkdir(parents=True)
+        receipt_file = root / f'{job.draft.key}.json'
+        receipt = job.draft.receipt(send_mod.Result(
+            State.DONE, 'confirmed_in_mailbox', sent_item_id='legacy-observation',
+            sent_at='2026-10-20T14:00:00+00:00'))
+        receipt_file.write_text(json.dumps(receipt))
+        grants = []
+
+        def grant(*args):
+            grants.append(args)
+            return self.worker.Grant.FRESH
+
+        self.run_managed(job, {job.route: self.transport(job, fixture)}, grant)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(grants, [])
+        self.assertEqual(json.loads(receipt_file.read_text()), receipt)
+
 
 class ManagedReplyDoor(FakeReplyDoor):
     def __init__(self, jobs):
