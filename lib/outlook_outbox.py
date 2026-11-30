@@ -4,8 +4,10 @@ The drafts and their delivery live in the record layer, or with engine_outbox se
 engine's door 22 ("Reply drafts and their delivery" in its docs/new-database.md). The sent copy
 then reaches the engine through intake's door 19, so nothing here logs the sent mail.
 """
+from __future__ import annotations
+
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 import fcntl
 import hashlib
@@ -123,7 +125,8 @@ def managed_bindings(settings: OutlookSettings, out: Path) -> list[dict]:
     return bindings
 
 
-def _register_managed(batch: ManagedBatch, settings: OutlookSettings, out: Path) -> None:
+def _register_managed(batch: ManagedBatch, settings: OutlookSettings, out: Path) -> list[ManagedJob]:
+    registered = []
     for job in batch.jobs:
         attempt, draft = job.attempt, job.draft
         if (attempt.mailbox_user_id != batch.mailbox_user_id
@@ -139,15 +142,29 @@ def _register_managed(batch: ManagedBatch, settings: OutlookSettings, out: Path)
             if (row['profile'], row['attempt']) != (_profile(settings), asdict(attempt)):
                 raise ValueError('managed_attempt_changed')
         else:
+            previous = managed_path(out, _legacy_key(draft.proposal_id, draft.version - 1))
+            if previous.exists():
+                older = json.loads(previous.read_text())
+                if (older['profile'] != _profile(settings)
+                        or older['attempt']['mailbox_user_id'] != attempt.mailbox_user_id
+                        or older['attempt']['attempt_id'] == attempt.attempt_id
+                        or (older['binding'] is not None and 'failure' not in older)):
+                    continue
             path.parent.mkdir(exist_ok=True, mode=0o700)
             _sync_directory(path.parent.parent)
             _save(path, dict(profile=_profile(settings), attempt=asdict(attempt), binding=None))
+        registered.append(job)
+    return registered
 
 
 def _dispatch_managed(batch: ManagedBatch, settings: OutlookSettings, ports: send.Ports,
-                      job: ManagedJob) -> send.Result:
+                      job: ManagedJob, engine: Engine | None) -> send.Result:
     path = managed_path(ports.out, job.draft.key)
     row = json.loads(path.read_text())
+    if failure := row.get('failure'):
+        if not row.get('failure_recorded') and 'claim_token' in failure and failure['claim_token'] != job.claim:
+            _save(path, dict(row, failure=dict(failure, claim_token=job.claim)))
+        return send.Result(send.State.NOT_SUBMITTED, failure['reason'])
     if row['binding'] is not None:
         return send.Result(send.State.PRESSED_UNCONFIRMED, 'managed_attempt_pending')
 
@@ -162,10 +179,18 @@ def _dispatch_managed(batch: ManagedBatch, settings: OutlookSettings, ports: sen
         grant = batch.grant(job, prepared)
         if grant is Grant.REFUSED:
             _save(path, row)
-        return grant is Grant.FRESH
+        return grant is Grant.FRESH and (engine is None or engine.bind_attempt(job.attempt, prepared.binding_id))
 
     dispatch = send.ManagedDispatch(job.attempt, batch.routes.get(job.route), authorize)
-    return send.send_submitted(job.draft, ports=ports, managed=dispatch)
+    result = send.send_submitted(job.draft, ports=ports, managed=dispatch)
+    if result.state is send.State.NOT_SUBMITTED:
+        row = json.loads(path.read_text())
+        failure = dict(reason=result.reason,
+                       failed_at=datetime.fromtimestamp(ports.now(), timezone.utc).isoformat(timespec='milliseconds'))
+        if row['binding'] is None:
+            failure['claim_token'] = job.claim
+        _save(path, dict(row, failure=failure))
+    return result
 
 
 def _managed_row(out: Path, row, id_field: str) -> bool:
@@ -271,6 +296,36 @@ class Engine:
             raise ValueError('receipt_not_recorded')
         raise Refused(reply.error)
 
+    def _attempt_post(self, attempt: send.AttemptIdentity, action: str, key: str,
+                      evidence: dict[str, str]) -> tuple[engine_mail.Reply, bool]:
+        identity = dict(draft_id=attempt.draft_id, version=attempt.approved_revision,
+                        attempt_id=attempt.attempt_id)
+        body = dict(idempotency_key=str(uuid.uuid5(uuid.UUID(attempt.attempt_id), key)),
+                    version=attempt.approved_revision, attempt_id=attempt.attempt_id, **evidence)
+        reply = self.door('POST', f'/jobs/reply-drafts/{attempt.draft_id}/{action}', json.dumps(body).encode())
+        return reply, 200 <= reply.status < 300 and all(reply.body.get(k) == v for k, v in identity.items())
+
+    def bind_attempt(self, attempt: send.AttemptIdentity, binding_id: str) -> bool:
+        reply, exact = self._attempt_post(attempt, 'binding', 'binding', dict(binding_id=binding_id))
+        return exact and reply.body.get('binding_id') == binding_id
+
+    def record_managed_failures(self, settings: OutlookSettings) -> None:
+        for path in sorted((self.out / 'outbox' / 'managed').glob('*.json')):
+            row = json.loads(path.read_text())
+            failure = row.get('failure')
+            if not failure or row.get('failure_recorded') or row['profile'] != _profile(settings):
+                continue
+            attempt = send.AttemptIdentity(**row['attempt'])
+            key = 'not_submitted:' + failure.get('claim_token', '')
+            reply, exact = self._attempt_post(attempt, 'failure', key, dict(failure, kind='not_submitted'))
+            current_version = reply.body.get('version')
+            superseded = (reply.error == 'draft_changed' and type(current_version) is int
+                          and current_version > attempt.approved_revision)
+            if (exact and reply.body.get('outcome') == 'failed') or superseded:
+                _save(path, dict(row, failure_recorded=True))
+            else:
+                self.counts['receipt_failed'] += 1
+
 
 def _record(book, path: Path, receipt: dict, counts: dict[str, int]) -> bool:
     """Record one saved receipt; it leaves disk only once recorded, and a refused one is never sent again.
@@ -345,11 +400,14 @@ def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door |
                 if not locked:
                     counts['deferred'] += 1
                     return counts
-                _register_managed(managed, settings, ports.out)
-            for job in managed.jobs:
-                result = _dispatch_managed(managed, settings, ports, job)
+                jobs = _register_managed(managed, settings, ports.out)
+            counts['deferred'] += len(managed.jobs) - len(jobs)
+            for job in jobs:
+                result = _dispatch_managed(managed, settings, ports, job, book if isinstance(book, Engine) else None)
                 if result.state in (send.State.NOT_IDLE, send.State.REFUSED):
                     counts['deferred'] += 1
+        if isinstance(book, Engine):
+            book.record_managed_failures(settings)
         pending = set()
         fenced_keys = set()
         for path in sorted(root.glob('*.json')):

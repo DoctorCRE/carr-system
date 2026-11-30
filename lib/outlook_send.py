@@ -61,6 +61,7 @@ class State(Enum):
     ALREADY_IN_MAILBOX = 'already_in_mailbox'
     FIELD_MISMATCH = 'field_mismatch'
     NOT_IDLE = 'not_idle'
+    NOT_SUBMITTED = 'not_submitted'
     FAILED = 'failed'
     REFUSED = 'refused'
 
@@ -136,6 +137,10 @@ class ManagedTransport:
 
     prepare: Callable[[Mail, AttemptIdentity], PreparedMail]
     submit: Callable[[PreparedMail], None]
+
+
+class NotSubmitted(Exception):
+    """A route verified that Outlook never submitted this attempt."""
 
 
 @dataclass(frozen=True)
@@ -1177,7 +1182,12 @@ def _send_managed(mail: Mail, key: str, ports: Ports, dispatch: ManagedDispatch)
         idle = ports.idle_seconds()
         if idle is None or idle < IDLE_SECONDS:
             return Result(State.NOT_IDLE, 'user_active')
-        prepared = transport.prepare(mail, dispatch.attempt)
+        try:
+            prepared = transport.prepare(mail, dispatch.attempt)
+        except NotSubmitted as proof:
+            return Result(State.NOT_SUBMITTED, str(proof))
+        except (TimeoutError, subprocess.TimeoutExpired):
+            return Result(State.REFUSED, 'managed_preparation_timeout')
         if (prepared.mailbox_user_id != dispatch.attempt.mailbox_user_id or prepared.mail != mail
                 or not prepared.item_id.strip() or not prepared.binding_id.strip()):
             return Result(State.REFUSED, 'prepared_binding_unverified')
@@ -1187,7 +1197,12 @@ def _send_managed(mail: Mail, key: str, ports: Ports, dispatch: ManagedDispatch)
         if not dispatch.authorize(prepared):
             return Result(State.PRESSED_UNCONFIRMED, 'managed_send_not_granted')
         ledger.append(dispatch.attempt.attempt_id, 'send', 'pressing', fingerprint(mail), ports.now())
-        transport.submit(prepared)
+        try:
+            transport.submit(prepared)
+        except NotSubmitted as proof:
+            return Result(State.NOT_SUBMITTED, str(proof))
+        except (TimeoutError, subprocess.TimeoutExpired):
+            return Result(State.PRESSED_UNCONFIRMED, 'managed_submit_timeout')
         return Result(State.PRESSED_UNCONFIRMED, 'awaiting_intake')
 
 

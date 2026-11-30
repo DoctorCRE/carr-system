@@ -18,6 +18,7 @@ import plistlib
 import importlib.util
 import os
 from pathlib import Path
+import runpy
 import stat
 import sqlite3
 import subprocess
@@ -1392,7 +1393,7 @@ finally:
             State.PRESSED_UNCONFIRMED: 'failed', State.WINDOW_NOT_CLOSED: 'failed',
             State.DUPLICATE_KEY: 'failed', State.ALREADY_IN_MAILBOX: 'failed',
             State.FIELD_MISMATCH: 'failed', State.NOT_IDLE: 'deferred',
-            State.FAILED: 'failed', State.REFUSED: 'failed',
+            State.NOT_SUBMITTED: 'failed', State.FAILED: 'failed', State.REFUSED: 'failed',
         }
         self.assertEqual(set(outcomes), set(State))
         for state, expected in outcomes.items():
@@ -2753,6 +2754,240 @@ class ManagedSendTests(unittest.TestCase):
         door = FakeReplyDoor('dell', dict(self.draft, draft_id=job.attempt.draft_id, document_ids=[]))
         self.worker.run(self.settings, self.ports, door)
         self.assertEqual(self.sent, [job.draft.mail])
+
+
+class ManagedReplyDoor(FakeReplyDoor):
+    def __init__(self, jobs):
+        super().__init__('joe')
+        self.current = {job.attempt.draft_id: job for job in jobs}
+        self.outcomes = {job.attempt.attempt_id: 'pending' for job in jobs}
+        self.bindings = {}
+        self.grants = []
+        self.captures = []
+        self.stale_failures = 0
+        self.lose_binding_ack = False
+        self.lose_failure_ack = False
+
+    def grant(self, job, prepared):
+        from lib.outlook_outbox import Grant
+        self.grants.append(job.attempt.attempt_id)
+        return Grant.FRESH
+
+    def retry(self, job, attempt_id):
+        attempt = job.attempt
+        current = self.current[attempt.draft_id]
+        if current != job:
+            return current
+        if self.outcomes[attempt.attempt_id] != 'failed':
+            return None
+        successor = replace(attempt, attempt_id=attempt_id, approved_revision=attempt.approved_revision + 1)
+        fresh = replace(job, draft=replace(job.draft, version=successor.approved_revision),
+                        attempt=successor, claim=str(uuid.UUID(int=92)))
+        self.current[attempt.draft_id] = fresh
+        self.outcomes[attempt_id] = 'pending'
+        return fresh
+
+    def __call__(self, method, path, body):
+        from lib.engine_mail import Reply
+        if path == '/jobs/leads/sources':
+            return Reply(200, {'senders': []})
+        if path == '/jobs/calendar/agenda':
+            return Reply(200, {'observed_at': json.loads(body)['observed_at']})
+        if method == 'GET':
+            return super().__call__(method, path, body)
+        request = json.loads(body)
+        self.calls.append((method, path, request))
+        if path == '/jobs/activities':
+            capture = request['email'].get('sent_capture')
+            if capture:
+                self.captures.append(capture)
+                attempt_id = self.bindings.get(capture['binding_id'])
+                if self.outcomes.get(attempt_id) == 'pending':
+                    self.outcomes[attempt_id] = 'confirmed_sent'
+            return Reply(201, {'activity_id': str(uuid.UUID(int=93)), 'existing': False,
+                               'about': [], 'unmatched': []})
+        _, _, _, draft_id, action = path.split('/')
+        job = self.current[draft_id]
+        attempt = job.attempt
+        identity = dict(draft_id=draft_id, version=attempt.approved_revision, attempt_id=attempt.attempt_id)
+        if any(request[field] != identity[field] for field in ('version', 'attempt_id')):
+            self.stale_failures += int(action == 'failure')
+            return Reply(409, {'error': 'draft_changed', 'version': identity['version']})
+        if action == 'binding' and attempt.attempt_id in self.grants:
+            self.bindings[request['binding_id']] = attempt.attempt_id
+            if self.lose_binding_ack:
+                return Reply(0, {})
+            return Reply(200, {**identity, 'binding_id': request['binding_id']})
+        if (action == 'failure' and request['kind'] == 'not_submitted'
+                and (attempt.attempt_id in self.grants or request.get('claim_token') == job.claim)):
+            self.outcomes[attempt.attempt_id] = 'failed'
+            if self.lose_failure_ack:
+                self.lose_failure_ack = False
+                return Reply(0, {})
+            return Reply(200, {**identity, 'outcome': 'failed'})
+        raise AssertionError((path, request))
+
+    def failures(self):
+        return [request for _, path, request in self.calls if path.endswith('/failure')]
+
+
+class ManagedRetryTests(unittest.TestCase):
+    setUp = OutboxTests.setUp
+    carr = OutboxTests.carr
+    job = ManagedSendTests.job
+
+    def run_batch(self, jobs, transport, door):
+        batch = self.worker.ManagedBatch(jobs[0].attempt.mailbox_user_id, jobs,
+                                         {jobs[0].route: transport}, door.grant)
+        return self.worker.run(self.settings, self.ports, door, managed=batch)
+
+    def observe(self, door, messages):
+        support = runpy.run_path(str(ROOT / 'ops/outlook-intake-selftest.py'))
+        case = support['IntakeTest']()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        intake, router = support['intake'], support['email_router']
+        settings = replace(load_settings(case.home), account=ACCOUNT, send_state=self.ports.out,
+                           engine_mail=True, engine_credentials=case.tmp / 'synthetic')
+        rows = []
+        for item, sent_item_id, marker in messages:
+            row = support['mail'](ACCOUNT if marker else 'postmaster@example.test', -timedelta(hours=1),
+                                  recipients=item.mail.to[0] if item else ACCOUNT,
+                                  subject=item.mail.subject if item else 'Delivery status notification',
+                                  message_id=f'<{sent_item_id}@example.test>')
+            if marker:
+                row.update(sent_folder=True, mailbox_user_id=item.mailbox_user_id,
+                           sent_item_id=sent_item_id, binding_id=marker, sent_at=None)
+            else:
+                row['body'] = ('Reporting-MTA: dns; mx.example.test\n'
+                               'Original-Message-ID: <ambiguous-one@example.test>\n'
+                               'Final-Recipient: rfc822; pending@example.test\nAction: failed\nStatus: 5.7.520\n'
+                               'Diagnostic-Code: smtp; 550 5.7.520 Message rejected')
+            rows.append(row)
+        support['write_db'](case.fake.fixture, rows)
+        with patch.object(intake, '__file__', str(case.repo / 'lib/outlook_intake.py')), \
+                patch.object(Path, 'home', return_value=case.home), \
+                patch.object(intake, 'load_settings', return_value=settings), \
+                patch.object(intake, 'datetime', wraps=datetime) as clock, \
+                patch.object(intake, '_carr', return_value=case.fake.carr), \
+                patch.object(intake, '_contacts', return_value=case.fake.contacts), \
+                patch.object(intake, '_decoder', return_value=case.fake.decode), \
+                patch.object(intake.engine_mail, 'connect', return_value=door), \
+                patch.object(router, 'step'), redirect_stdout(StringIO()):
+            clock.now.return_value = support['NOW']
+            self.assertEqual(intake.main(), 0)
+        case.doCleanups()
+
+    def test_mixed_copies_retry_one_attempt_and_ignore_stale_outcomes(self):
+        confirmed, fixture = self.job(copy='confirmed')
+        pending, _ = self.job(copy='pending')
+        failed, _ = self.job(copy='failed')
+        jobs = (confirmed, pending, failed)
+        door = ManagedReplyDoor(jobs)
+        door.lose_failure_ack = True
+        prepared, submissions = {}, []
+        fixture_capture = fixture['capture']
+        ids = {attempt['attempt_id']: copy for copy, attempt in fixture['attempts'].items()}
+        ids[fixture['retry_attempt_id']] = 'retry'
+
+        def prepare(mail, attempt):
+            copy = ids.get(attempt.attempt_id, 'ineligible')
+            binding = fixture_capture['binding_id'] if copy == 'confirmed' else 'sample-binding-' + copy
+            item = send_mod.PreparedMail('prepared-' + copy, binding, attempt.mailbox_user_id, mail)
+            prepared[copy] = item
+            return item
+
+        def submit(item):
+            submissions.append(item.item_id)
+            if item == prepared.get('pending'):
+                raise TimeoutError('Outlook acknowledgement was lost')
+            if item == prepared.get('failed'):
+                raise send_mod.NotSubmitted(fixture['failure']['reason'])
+            if item == prepared.get('retry'):
+                self.assertEqual(self.run_batch((fresh,), transport, door)['deferred'], 1)
+
+        transport = send_mod.ManagedTransport(prepare, submit)
+        self.run_batch(jobs, transport, door)
+        initial = ['prepared-confirmed', 'prepared-pending', 'prepared-failed']
+        self.assertEqual(submissions, initial)
+        bound, uncertain = prepared['confirmed'], prepared['pending']
+        self.observe(door, [(bound, fixture_capture['sent_item_id'], bound.binding_id),
+                            (uncertain, 'ambiguous-one', uncertain.binding_id),
+                            (uncertain, 'ambiguous-two', uncertain.binding_id),
+                            (None, 'late-delivery-report', None)])
+        self.assertEqual({capture['sent_item_id']: capture['binding_id'] for capture in door.captures},
+                         {fixture_capture['sent_item_id']: bound.binding_id, 'ambiguous-one': None,
+                          'ambiguous-two': None})
+        self.assertFalse(any(body and body.get('email', {}).get('message_id') == 'late-delivery-report@example.test'
+                             for _, _, body in door.calls))
+        self.assertEqual(list(door.outcomes.values()), ['confirmed_sent', 'pending', 'failed'])
+        self.assertEqual(door.failures()[0]['reason'], fixture['failure']['reason'])
+        self.assertEqual(len(door.failures()), 1)
+        self.assertNotIn('claim_token', door.failures()[0])
+        fresh = door.retry(failed, fixture['retry_attempt_id'])
+        self.assertEqual(door.retry(failed, str(uuid.uuid4())), fresh)
+        self.run_batch((fresh,), transport, door)
+        self.assertEqual(door.outcomes[fresh.attempt.attempt_id], 'pending')
+        self.assertEqual(door.stale_failures, 1)
+        for neighbor in (confirmed, pending):
+            with self.subTest(copy=neighbor.attempt.draft_id):
+                self.assertIsNone(door.retry(neighbor, str(uuid.uuid4())))
+                ineligible = replace(neighbor, draft=replace(neighbor.draft, version=3),
+                                     attempt=replace(neighbor.attempt, approved_revision=3,
+                                                     attempt_id=str(uuid.uuid4())))
+                self.run_batch((ineligible,), transport, door)
+        self.run_batch((fresh, *jobs), transport, door)
+        self.assertEqual(submissions, initial + ['prepared-retry'])
+        self.assertNotIn('ineligible', prepared)
+        self.assertEqual(door.grants.count(fresh.attempt.attempt_id), 1)
+        old, new = prepared['failed'], prepared['retry']
+        self.assertNotEqual(old.binding_id, new.binding_id)
+        self.assertEqual(door.failures()[1:], door.failures()[:1])
+        self.observe(door, [(old, 'stale-old-attempt', old.binding_id)])
+        self.assertEqual(door.captures[-1]['binding_id'], old.binding_id)
+        self.assertEqual(door.outcomes[fresh.attempt.attempt_id], 'pending')
+        self.observe(door, [(new, 'fresh-retry-attempt', new.binding_id)])
+        self.assertEqual(door.outcomes[fresh.attempt.attempt_id], 'confirmed_sent')
+        self.assertEqual(door.outcomes[failed.attempt.attempt_id], 'failed')
+
+    def test_only_proven_abort_before_send_can_fail_without_a_fence(self):
+        job, fixture = self.job(copy='failed', claim=str(uuid.UUID(int=91)))
+        door = ManagedReplyDoor((job,))
+        timeout = send_mod.ManagedTransport(Mock(side_effect=TimeoutError), self.fail)
+        self.run_batch((job,), timeout, door)
+        timeout.prepare.assert_called_once()
+        self.assertEqual(door.outcomes[job.attempt.attempt_id], 'pending')
+        self.assertEqual(door.failures(), [])
+        self.assertIsNone(door.retry(job, fixture['retry_attempt_id']))
+        aborted = send_mod.ManagedTransport(Mock(side_effect=send_mod.NotSubmitted(fixture['failure']['reason'])),
+                                            self.fail)
+        self.run_batch((job,), aborted, door)
+        aborted.prepare.assert_called_once()
+        self.assertEqual(door.grants, [])
+        self.assertEqual(door.outcomes[job.attempt.attempt_id], 'failed')
+        [failure] = door.failures()
+        self.assertEqual((failure['attempt_id'], failure['claim_token']), (job.attempt.attempt_id, job.claim))
+        fresh = door.retry(job, fixture['retry_attempt_id'])
+        self.assertIsNotNone(fresh)
+        item = send_mod.PreparedMail('retry-item', 'retry-marker', fresh.attempt.mailbox_user_id, fresh.draft.mail)
+        transport = send_mod.ManagedTransport(Mock(return_value=item), Mock())
+        self.run_batch((fresh, job), transport, door)
+        self.run_batch((fresh,), transport, door)
+        transport.submit.assert_called_once_with(item)
+
+    def test_lost_engine_binding_ack_leaves_the_attempt_pending(self):
+        job, fixture = self.job()
+        door = ManagedReplyDoor((job,))
+        door.lose_binding_ack = True
+        item = send_mod.PreparedMail('prepared-copy', fixture['capture']['binding_id'],
+                                     job.attempt.mailbox_user_id, job.draft.mail)
+        transport = send_mod.ManagedTransport(Mock(return_value=item), self.fail)
+        self.run_batch((job,), transport, door)
+        self.run_batch((job,), transport, door)
+        transport.prepare.assert_called_once()
+        self.assertEqual(door.grants, [job.attempt.attempt_id])
+        self.assertEqual(door.failures(), [])
+        self.assertIsNone(door.retry(job, fixture['retry_attempt_id']))
 
 
 if __name__ == '__main__':
