@@ -199,7 +199,10 @@ test('only the scheduler writer can execute the bounded engine watch functions',
     await assert.rejects(c.query('select * from ops.' + table), { code: '42501' });
   }
   await assert.rejects(c.query('select ops.subject_watch_engine_targets()'), { code: '42501' });
-  for (const name of ['read_subject_watch_engine_batch', 'sweep_subject_watch_engine']) {
+  for (const name of [
+    'read_subject_watch_engine_batch', 'sweep_subject_watch_engine',
+    'read_subject_watch_snapshot_batch', 'apply_subject_watch_engine_chunk',
+  ]) {
     const { rows } = await c.query(`
       select coalesce(r.rolname,'public') as role
       from pg_proc p cross join lateral aclexplode(p.proacl) a left join pg_roles r on r.oid=a.grantee
@@ -979,6 +982,7 @@ test('reapplying the snapshot migration preserves an established watch cursor', 
     await db.query(migration);
     await db.query(migration);
     assert.deepEqual(await cursor(), before);
+    assert.equal((await db.query('select ops.scac_mutation_catalog_v118_current() as current')).rows[0].current, true);
   } finally {
     await db.query('rollback');
   }

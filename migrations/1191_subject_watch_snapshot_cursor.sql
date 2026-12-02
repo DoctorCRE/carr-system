@@ -240,3 +240,25 @@ revoke all on function ops.read_subject_watch_snapshot_batch(timestamptz,integer
   from public,carr_reader,carr_writer,carr_authority,carr_jobs,dot_reader;
 grant execute on function ops.read_subject_watch_snapshot_batch(timestamptz,integer,uuid[]),
   ops.apply_subject_watch_engine_chunk(timestamptz,jsonb) to carr_writer;
+
+do $contract$
+declare contract jsonb:=ops.scac_current_grant_contract(); entries jsonb;
+begin
+  select jsonb_agg(entry order by entry->>'signature') into entries
+  from (select jsonb_build_object(
+    'grantee','carr_writer','signature',signature,'grantable',false,'privilege','execute',
+    'ingress_key','db-function-acl:'||signature||':carr_writer:execute','ingress_kind','db_function_acl',
+    'function_kind','f','security_definer',true,'volatility','v','parallel','u',
+    'config',jsonb_build_array('search_path=pg_catalog, pg_temp')) as entry
+    from (values
+      ('ops.read_subject_watch_snapshot_batch(p_now timestamp with time zone, p_limit integer, p_attempted uuid[])'),
+      ('ops.apply_subject_watch_engine_chunk(p_now timestamp with time zone, p_item jsonb)')
+    ) f(signature)
+  ) grants
+  where not (contract->'secdef_execute' @> jsonb_build_array(entry));
+  if entries is not null then
+    contract:=jsonb_set(contract,'{secdef_execute}',(contract->'secdef_execute')||entries);
+    execute format('create or replace function ops.scac_current_grant_contract() returns jsonb language sql immutable set search_path=pg_catalog as %L',
+      'select '||quote_literal(contract::text)||'::jsonb');
+  end if;
+end $contract$;
