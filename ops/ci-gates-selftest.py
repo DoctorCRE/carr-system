@@ -123,6 +123,23 @@ class GatesTest(unittest.TestCase):
         self.assertEqual(rc, 0, output)
         self.assertIn('measured guard passed', output)
 
+    def test_guard_starts_on_shard_one_without_moving_other_suites(self):
+        for name in ('a', 'b', 'c', 'guard'):
+            self.suite(f'ops/{name}-selftest.py', 'pass')
+        for name in ('a', 'b'):
+            self.suite(f'tools/test-{name}.sh', '#!/bin/sh\nexit 0')
+
+        for shard, expected in (
+            (1, ['guard-selftest.py', 'a-selftest.py', 'c-selftest.py', 'test_migration_fixture.py', 'test-b.sh']),
+            (2, ['b-selftest.py', 'test-a.sh']),
+        ):
+            with self.subTest(shard=shard):
+                rc, output = self.run_ci('--gate-shard', f'{shard}/2', settings={'CARR_CI_GATE_JOBS': '1'})
+                self.assertEqual(rc, 0, output)
+                suites = [name for name in re.findall(r'^gate-start gate-(\S+)$', output, re.MULTILINE)
+                          if name.endswith(('.py', '.sh'))]
+                self.assertEqual(suites, expected)
+
     def test_suite_can_remove_its_empty_temporary_directory(self):
         self.suite('ops/remove-selftest.py',
                    'import tempfile\nfrom pathlib import Path\nPath(tempfile.gettempdir()).rmdir()')
