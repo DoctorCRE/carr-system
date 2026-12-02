@@ -240,12 +240,32 @@ function readDealWatchField(value: unknown) {
   return { change_id, table_name, action, field, old_value, new_value, actor, for_user, changed_at };
 }
 
-type EngineWatchRead = { status: "ok"; changes: ReturnType<typeof readDealWatchField>[] } | { status: "missing" };
+type WatchPosition = { since: string } | { after_snapshot: string };
+export type EngineWatchRead =
+  | { status: "ok"; changes: ReturnType<typeof readDealWatchField>[]; next_snapshot: string | null }
+  | { status: "missing" };
+
+export function isEngineWatchSnapshot(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const parts = /^([1-9]\d{0,19}):([1-9]\d{0,19}):([1-9]\d{0,19}(?:,[1-9]\d{0,19})*)?$/u.exec(value);
+  if (!parts?.[1] || !parts[2]) return false;
+  const xmin = BigInt(parts[1]);
+  const xmax = BigInt(parts[2]);
+  if (xmin < 3n || xmax < xmin || xmax > 18_446_744_073_709_551_615n) return false;
+  let previous = xmin - 1n;
+  for (const xid of parts[3]?.split(",") ?? []) {
+    const current = BigInt(xid);
+    if (current <= previous || current >= xmax) return false;
+    previous = current;
+  }
+  return true;
+}
 
 export async function readEngineDealWatch(
   env: EngineEnv,
   watch: DealWatchTarget,
   timeout: number,
+  position: WatchPosition = watch,
 ): Promise<EngineWatchRead> {
   const { target, headers } = engineJobRequest(
     env,
@@ -254,7 +274,8 @@ export async function readEngineDealWatch(
     watch.subscriber,
   );
   target.searchParams.set("subscriber", watch.subscriber);
-  target.searchParams.set("since", watch.since);
+  if ("after_snapshot" in position) target.searchParams.set("after_snapshot", position.after_snapshot);
+  else target.searchParams.set("since", position.since);
   const response = await fetch(target, { headers, redirect: "manual", signal: AbortSignal.timeout(timeout) }).catch(
     () => {
       throw new Error("engine_watch_unavailable");
@@ -277,10 +298,16 @@ export async function readEngineDealWatch(
     !Array.isArray(payload.changes)
   )
     throw new Error("invalid_engine_watch_response");
-  return {
-    status: "ok",
-    changes: payload.changes.map(readDealWatchField),
-  };
+  let nextSnapshot = null;
+  if ("after_snapshot" in position) {
+    if (
+      !isEngineWatchSnapshot(payload.next_snapshot) ||
+      (position.after_snapshot === "initial" && payload.changes.length > 0)
+    )
+      throw new Error("invalid_engine_watch_snapshot");
+    nextSnapshot = payload.next_snapshot;
+  }
+  return { status: "ok", changes: payload.changes.map(readDealWatchField), next_snapshot: nextSnapshot };
 }
 
 export async function saveAssistantChange(env: EngineEnv, partner: string, save: Save) {
