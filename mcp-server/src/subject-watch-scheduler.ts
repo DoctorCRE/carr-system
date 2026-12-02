@@ -32,13 +32,23 @@ function snapshotXmax(snapshot: string) {
   return BigInt(snapshot.slice(snapshot.indexOf(":") + 1, snapshot.lastIndexOf(":")));
 }
 
+function snapshotAtOrAfterCutover(floor: string, cutover: string) {
+  const floorXmax = snapshotXmax(floor);
+  const cutoverXmax = snapshotXmax(cutover);
+  if (floorXmax !== cutoverXmax) return floorXmax > cutoverXmax;
+  // A save can commit without advancing xmax if a newer transaction already finished.
+  const floorInProgress = floor.slice(floor.lastIndexOf(":") + 1);
+  if (floorInProgress === "") return true;
+  const cutoverInProgress = new Set(cutover.slice(cutover.lastIndexOf(":") + 1).split(","));
+  return floorInProgress.split(",").every((xid) => cutoverInProgress.has(xid));
+}
+
 async function readSnapshotWatch(env: EngineEnv, watch: SnapshotTarget, timeout: number, cutover: string) {
   const { watch_id, lifecycle_version, floor_snapshot, prior_snapshot, initial_snapshot } = watch;
   const position = { watch_id, lifecycle_version, floor_snapshot, prior_snapshot };
-  // Equal xmax can still leave the lifecycle floor on either side of cutover.
   const after =
     prior_snapshot ??
-    (initial_snapshot !== null && snapshotXmax(initial_snapshot) > snapshotXmax(cutover) ? initial_snapshot : null);
+    (initial_snapshot !== null && snapshotAtOrAfterCutover(initial_snapshot, cutover) ? initial_snapshot : null);
   try {
     const deadline = Date.now() + timeout;
     if (after === null) {
