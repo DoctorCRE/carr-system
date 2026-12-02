@@ -28,23 +28,32 @@ type EngineChunkResult = "complete" | "more" | "stale" | "retry";
 type QueryParameter = string | string[];
 type PoolConstructor = new (config: PoolConfig) => Pick<Pool, "connect" | "end">;
 
+function snapshotXmax(snapshot: string) {
+  return BigInt(snapshot.slice(snapshot.indexOf(":") + 1, snapshot.lastIndexOf(":")));
+}
+
 async function readSnapshotWatch(env: EngineEnv, watch: SnapshotTarget, timeout: number, cutover: string) {
   const { watch_id, lifecycle_version, floor_snapshot, prior_snapshot, initial_snapshot } = watch;
   const position = { watch_id, lifecycle_version, floor_snapshot, prior_snapshot };
-  const after = prior_snapshot ?? initial_snapshot;
+  // Equal xmax can still leave the lifecycle floor on either side of cutover.
+  const after =
+    prior_snapshot ??
+    (initial_snapshot !== null && snapshotXmax(initial_snapshot) > snapshotXmax(cutover) ? initial_snapshot : null);
   try {
     const deadline = Date.now() + timeout;
-    if (initial_snapshot !== null) {
+    if (after === null) {
+      const validation = await readEngineDealWatch(env, watch, timeout, { after_snapshot: cutover });
+      if (validation.status === "missing") return { ...position, ...validation };
+      const drain = await readEngineDealWatch(env, watch, Math.max(1, deadline - Date.now()));
+      return { ...position, ...drain, drain_since: watch.since, next_snapshot: cutover };
+    }
+    if (prior_snapshot === null) {
       const initial = await readEngineDealWatch(env, watch, timeout, { after_snapshot: "initial" });
       if (initial.status === "missing" || initial.next_snapshot === after) return { ...position, ...initial };
       // The shared database captured the boundary during the lifecycle write, before this poll.
     }
-    if (after !== null) {
-      const read = await readEngineDealWatch(env, watch, Math.max(1, deadline - Date.now()), { after_snapshot: after });
-      return { ...position, ...read };
-    }
-    const drain = await readEngineDealWatch(env, watch, timeout);
-    return { ...position, ...drain, drain_since: watch.since, next_snapshot: cutover };
+    const read = await readEngineDealWatch(env, watch, Math.max(1, deadline - Date.now()), { after_snapshot: after });
+    return { ...position, ...read };
   } catch {
     return { ...position, status: "retry" };
   }

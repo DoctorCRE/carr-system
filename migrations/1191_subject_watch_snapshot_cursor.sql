@@ -170,8 +170,11 @@ begin
         from jsonb_to_recordset(item.changes) as x(change_id bigint,table_name text,action text,field text,
           old_value jsonb,new_value jsonb,actor text,for_user text,changed_at timestamptz)
         join fields using (table_name)
-        where ((snapshot_mode and item.drain_since is null)
-          or changed_at between coalesce(item.drain_since,w.since) and p_now)
+        where (case
+          when not snapshot_mode then changed_at between w.since and p_now
+          -- A delayed sweep must process the full timestamp drain before committing its cursor.
+          when item.drain_since is not null then changed_at>=item.drain_since
+          else true end)
           and actor<>'old_system' and field=any(fields.material)
           and (required_action is null or action=required_action)
           and (w.include_self or (actor is distinct from w.subscriber and for_user is distinct from w.subscriber))

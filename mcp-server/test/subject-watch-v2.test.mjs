@@ -906,7 +906,7 @@ test('an existing engine watch drains from its timestamp floor, then reads from 
   await sweep(10, true, cutover);
   await sweep(15, true, cutover);
   await sweep(20, true, cutover);
-  assert.deepEqual(requests, ['2027-02-01T12:00:00.000Z', cutover, '11:11:']);
+  assert.deepEqual(requests, [cutover, '2027-02-01T12:00:00.000Z', cutover, '11:11:']);
   assert.deepEqual(await engineReceiptKeys(db, id), ['engine:1', 'engine:2', 'engine:3']);
 });
 
