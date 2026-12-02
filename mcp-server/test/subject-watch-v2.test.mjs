@@ -932,6 +932,34 @@ for (const action of ['pause', 'resume', 'delete', 'advance']) {
 }
 
 
+test('first snapshot activation skips earlier history and keeps a save before the first poll finishes', async t => {
+  const { db, addWatch, sweep } = await engineWatchFixture(t, { activate: false });
+  const { id, deal } = await addWatch('Synthetic first activation watch');
+  const cutover = await snapshot(db);
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async target => {
+    const after = target.searchParams.get('after_snapshot');
+    requests.push(after);
+    if (after === null) return engineWatchResponse(deal, []);
+    if (after === 'initial') {
+      await db.query('select pg_current_xact_id()');
+      return snapshotResponse(deal, await snapshot(db));
+    }
+    const { rows: [{ activation }] } = await db.query(
+      'select snapshot::text as activation from ops.subject_watch_engine_start',
+    );
+    assert.equal(after, activation);
+    assert.notEqual(after, cutover);
+    return snapshotResponse(deal, await snapshot(db), phaseMove(deal, '2', 5, 'touring', 'negotiation'));
+  });
+  await db.query('select pg_current_xact_id()');
+  await sweep(5, true, cutover);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0], 'initial');
+  assert.deepEqual(await engineReceiptKeys(db, id), ['engine:2']);
+});
+
+
 test('reapplying the snapshot migration preserves an established watch cursor', async t => {
   const { db, addWatch, sweep } = await engineWatchFixture(t);
   const { id, deal } = await addWatch('Synthetic migration rerun watch');

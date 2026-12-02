@@ -246,7 +246,19 @@ export type EngineWatchRead =
   | { status: "missing" };
 
 export function isEngineWatchSnapshot(value: unknown): value is string {
-  return typeof value === "string" && /^[1-9]\d{0,19}:[1-9]\d{0,19}:(?:[1-9]\d{0,19}(?:,[1-9]\d{0,19})*)?$/.test(value);
+  if (typeof value !== "string") return false;
+  const parts = /^([1-9]\d{0,19}):([1-9]\d{0,19}):([1-9]\d{0,19}(?:,[1-9]\d{0,19})*)?$/u.exec(value);
+  if (!parts?.[1] || !parts[2]) return false;
+  const xmin = BigInt(parts[1]);
+  const xmax = BigInt(parts[2]);
+  if (xmin < 3n || xmax < xmin || xmax > 18_446_744_073_709_551_615n) return false;
+  let previous = xmin - 1n;
+  for (const xid of parts[3]?.split(",") ?? []) {
+    const current = BigInt(xid);
+    if (current <= previous || current >= xmax) return false;
+    previous = current;
+  }
+  return true;
 }
 
 export async function readEngineDealWatch(
@@ -286,17 +298,16 @@ export async function readEngineDealWatch(
     !Array.isArray(payload.changes)
   )
     throw new Error("invalid_engine_watch_response");
-  const snapshot = "after_snapshot" in position ? payload.next_snapshot : null;
-  if (
-    "after_snapshot" in position &&
-    (!isEngineWatchSnapshot(snapshot) || (position.after_snapshot === "initial" && payload.changes.length > 0))
-  )
-    throw new Error("invalid_engine_watch_snapshot");
-  return {
-    status: "ok",
-    changes: payload.changes.map(readDealWatchField),
-    next_snapshot: isEngineWatchSnapshot(snapshot) ? snapshot : null,
-  };
+  let nextSnapshot = null;
+  if ("after_snapshot" in position) {
+    if (
+      !isEngineWatchSnapshot(payload.next_snapshot) ||
+      (position.after_snapshot === "initial" && payload.changes.length > 0)
+    )
+      throw new Error("invalid_engine_watch_snapshot");
+    nextSnapshot = payload.next_snapshot;
+  }
+  return { status: "ok", changes: payload.changes.map(readDealWatchField), next_snapshot: nextSnapshot };
 }
 
 export async function saveAssistantChange(env: EngineEnv, partner: string, save: Save) {
