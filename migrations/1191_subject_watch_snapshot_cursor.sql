@@ -41,7 +41,7 @@ returns table(floor_snapshot text,prior_snapshot text,initial_snapshot text)
 language sql stable set search_path=pg_catalog,pg_temp as $$
   select floor.snapshot,
     case when q.floor_snapshot::text is not distinct from floor.snapshot then q.snapshot::text end,
-    case when q.floor_snapshot::text is distinct from floor.snapshot or q.checked_at is null then floor.snapshot end
+    case when q.floor_snapshot::text is distinct from floor.snapshot or q.snapshot is null then floor.snapshot end
   from ops.subject_watch_engine_start s
   left join ops.subject_watch_engine_floor f on f.watch_id=p_id
   left join ops.subject_watch_engine_delivery q on q.watch_id=p_id
@@ -212,7 +212,7 @@ begin
     update ops.subject_watch_engine_delivery set failure_count=0,failure_code=null,missing_at=null,
       last_emitted_at=case when cardinality(receipt_ids)>0 then greatest(last_emitted_at,p_now) else last_emitted_at end,
       checked_at=case when cardinality(receipt_ids)<100 then greatest(checked_at,p_now) else checked_at end,
-      floor_snapshot=case when cardinality(receipt_ids)<100 and (snapshot_mode or snapshot is null)
+      floor_snapshot=case when cardinality(receipt_ids)<100 and snapshot_mode
         then cursor_state.floor_snapshot::pg_snapshot else floor_snapshot end,
       snapshot=case when cardinality(receipt_ids)<100 and snapshot_mode then item.next_snapshot else snapshot end
     where watch_id=w.watch_id;

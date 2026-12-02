@@ -231,7 +231,7 @@ async function engineWatchFixture(t, { activate = true } = {}) {
   )).rows[0];
   const addWatch = async (name, {
     deal, subscribedAt = '2027-02-01T11:50:00Z', subscriber = 'joe', state = 'watching',
-    changeKind = 'reply_arrived',
+    changeKind = 'reply_arrived', beforeSnapshotMigration = false,
   } = {}) => {
     deal ??= (await db.query(`
       insert into deal(client_id,name,deal_type,phase,owner,created_by,updated_by)
@@ -241,6 +241,9 @@ async function engineWatchFixture(t, { activate = true } = {}) {
       select id,'deal',$1,'{}',jsonb_build_object('change_kinds',jsonb_build_array($5::text),'include_self_changes',false),
         $4,$2 from actor where slug=$3 returning id, subject_id as deal`, [deal, subscribedAt, subscriber, state, changeKind]);
     watchIds.push(watch.id);
+    if (beforeSnapshotMigration) {
+      await db.query('delete from ops.subject_watch_engine_floor where watch_id=$1', [watch.id]);
+    }
     return watch;
   };
   const sweep = (minute, on = true, cutover) => sweepSubjectWatches({ scheduledTime: Date.UTC(2027, 1, 1, 12, minute) }, {
@@ -867,7 +870,7 @@ for (const state of ['watching', 'paused']) {
 
 test('a delayed cutover sweep drains a move newer than its scheduled time', async t => {
   const { db, addWatch, sweep } = await engineWatchFixture(t);
-  const { id, deal } = await addWatch('Synthetic watch with a delayed cutover sweep');
+  const { id, deal } = await addWatch('Synthetic watch with a delayed cutover sweep', { beforeSnapshotMigration: true });
   t.mock.method(globalThis, 'fetch', async () => engineWatchResponse(deal, []));
   await sweep(1);
   const cutover = await snapshot(db);
@@ -882,7 +885,7 @@ test('a delayed cutover sweep drains a move newer than its scheduled time', asyn
 
 test('an Engine-rejected cutover leaves a watch able to drain after the setting is corrected', async t => {
   const { db, addWatch, sweep } = await engineWatchFixture(t);
-  const { id, deal } = await addWatch('Synthetic watch with an invalid cutover');
+  const { id, deal } = await addWatch('Synthetic watch with an invalid cutover', { beforeSnapshotMigration: true });
   t.mock.method(globalThis, 'fetch', async () => engineWatchResponse(deal, []));
   await sweep(1);
   const cutover = await snapshot(db);
@@ -1017,7 +1020,7 @@ test('snapshot intake delivers B while A is open and delivers A once after it co
 
 test('an existing engine watch drains from its timestamp floor, then reads from the configured cutover', async t => {
   const { db, addWatch, sweep } = await engineWatchFixture(t);
-  const { id, deal } = await addWatch('Synthetic cutover watch');
+  const { id, deal } = await addWatch('Synthetic cutover watch', { beforeSnapshotMigration: true });
   t.mock.method(globalThis, 'fetch', async () =>
     engineWatchResponse(deal, phaseMove(deal, '1', 3, null, 'touring')));
   await sweep(5);
