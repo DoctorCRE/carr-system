@@ -768,6 +768,75 @@ async function engineReceiptKeys(db, id) {
   `, [id])).rows.map(row => row.semantic_key).sort();
 }
 
+test('enabling snapshots after a timestamp sweep skips moves committed before subscription', async t => {
+  const { db, addWatch, sweep } = await engineWatchFixture(t);
+  await db.query('create temporary table watch_test_moves (id integer, xid xid8 default pg_current_xact_id())');
+  const cutover = await snapshot(db);
+  await db.query('insert into watch_test_moves(id) values(1)');
+  const { id, deal } = await addWatch('Synthetic watch during timestamp intake', {
+    subscribedAt: '2027-02-01T12:02:00Z',
+  });
+  const moves = {
+    1: phaseMove(deal, '1', 1, null, 'touring'),
+    2: phaseMove(deal, '2', 17, 'touring', 'negotiation'),
+  };
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async target => {
+    const after = target.searchParams.get('after_snapshot');
+    requests.push(after);
+    if (after === 'initial') return snapshotResponse(deal, await snapshot(db));
+    const { rows: [{ cursor, ids }] } = await db.query(`
+      select pg_current_snapshot()::text as cursor, array(
+        select id from watch_test_moves
+        where $1::pg_snapshot is null or not pg_visible_in_snapshot(xid,$1::pg_snapshot)
+      ) as ids
+    `, [after]);
+    const changes = ids.flatMap(id => moves[id]);
+    if (after !== null) return snapshotResponse(deal, cursor, changes);
+    const since = Date.parse(target.searchParams.get('since'));
+    return engineWatchResponse(deal, changes.filter(change => Date.parse(change.changed_at) >= since));
+  });
+  const delivery = async () => (await db.query(`
+    select snapshot::text, floor_snapshot::text from ops.subject_watch_engine_delivery where watch_id=$1
+  `, [id])).rows[0];
+
+  await sweep(5);
+  const afterTimestamp = await delivery();
+  assert.deepEqual(await engineReceiptKeys(db, id), []);
+  await sweep(10, true, cutover);
+  await sweep(15, true, cutover);
+  assert.deepEqual(await engineReceiptKeys(db, id), []);
+  assert.deepEqual(afterTimestamp, { snapshot: null, floor_snapshot: null });
+
+  const beforeRollback = await delivery();
+  assert.ok(beforeRollback.snapshot && beforeRollback.floor_snapshot);
+  requests.length = 0;
+  await sweep(16);
+  assert.deepEqual(requests, [null]);
+  assert.deepEqual(await delivery(), beforeRollback);
+  await db.query('insert into watch_test_moves(id) values(2)');
+  requests.length = 0;
+  await sweep(20, true, cutover);
+  assert.deepEqual(requests, [beforeRollback.snapshot]);
+  assert.deepEqual(await engineReceiptKeys(db, id), ['engine:2']);
+});
+
+test('a stored lifecycle floor without a snapshot cursor still initializes from that floor', async t => {
+  const { db, addWatch, sweep } = await engineWatchFixture(t);
+  const { id, deal } = await addWatch('Synthetic watch with timestamp-only progress');
+  t.mock.method(globalThis, 'fetch', async () => engineWatchResponse(deal, []));
+  await sweep(5);
+  const { rows: [{ floor_snapshot: floor }] } = await db.query(`
+    update ops.subject_watch_engine_delivery d set floor_snapshot=f.snapshot
+    from ops.subject_watch_engine_floor f where d.watch_id=$1 and f.watch_id=d.watch_id
+    returning d.floor_snapshot::text
+  `, [id]);
+  const { rows: [{ initial_snapshot: initial }] } = await db.query(
+    'select initial_snapshot from ops.subject_watch_engine_cursor($1)', [id],
+  );
+  assert.equal(initial, floor);
+});
+
 for (const state of ['watching', 'paused']) {
   test(`a ${state === 'watching' ? 'new' : 'resumed'} watch reads from its lifecycle snapshot independently of cutover`, async t => {
     const { db, addWatch, sweep } = await engineWatchFixture(t);
