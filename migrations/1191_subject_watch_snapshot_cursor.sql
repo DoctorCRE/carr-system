@@ -110,7 +110,7 @@ declare
   snapshot_mode boolean:=p_item ? 'prior_snapshot';
 begin
   select * into item from jsonb_to_record(p_item) as x(watch_id uuid,lifecycle_version integer,status text,changes jsonb,
-    prior_snapshot text,floor_snapshot text,next_snapshot pg_snapshot,drain boolean);
+    prior_snapshot text,floor_snapshot text,next_snapshot pg_snapshot,drain_since timestamptz);
   if not pg_try_advisory_xact_lock(hashtextextended('subject-watch-engine:'||item.watch_id,0)) then return 'stale'; end if;
   if snapshot_mode then
     -- Lifecycle writes and cursor compare-and-swap must share the same transaction.
@@ -170,7 +170,8 @@ begin
         from jsonb_to_recordset(item.changes) as x(change_id bigint,table_name text,action text,field text,
           old_value jsonb,new_value jsonb,actor text,for_user text,changed_at timestamptz)
         join fields using (table_name)
-        where ((snapshot_mode and item.drain is not true) or changed_at between w.since and p_now)
+        where ((snapshot_mode and item.drain_since is null)
+          or changed_at between coalesce(item.drain_since,w.since) and p_now)
           and actor<>'old_system' and field=any(fields.material)
           and (required_action is null or action=required_action)
           and (w.include_self or (actor is distinct from w.subscriber and for_user is distinct from w.subscriber))

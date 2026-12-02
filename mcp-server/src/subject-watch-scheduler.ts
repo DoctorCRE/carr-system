@@ -44,7 +44,7 @@ async function readSnapshotWatch(env: EngineEnv, watch: SnapshotTarget, timeout:
       return { ...position, ...read };
     }
     const drain = await readEngineDealWatch(env, watch, timeout);
-    return { ...position, ...drain, drain: true, next_snapshot: cutover };
+    return { ...position, ...drain, drain_since: watch.since, next_snapshot: cutover };
   } catch {
     return { ...position, status: "retry" };
   }
