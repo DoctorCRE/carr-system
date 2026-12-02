@@ -19,6 +19,8 @@ PROGRAM_PATTERNS = (
     'test/doc_drift/test_*.py', 'test/doc_drift_product/test_*.py',
     'tools/test-*.sh', 'tools/test_*.sh',
 )
+# The guard suite can take 14 minutes on CI. Start it on the lighter shard.
+GUARD_SUITE = 'ops/guard-selftest.py'
 INVARIANTS = (
     'rule-load-layer-check', 'rule-classification-parity-check',
     'selftest-git-isolation-check', 'sync-core-rule-ids', 'rule-route-coverage',
@@ -100,7 +102,8 @@ class Gates:
                 print(f'        \033[33mnot run\033[0m  {name} — {why}', file=sys.stderr)
                 continue
             self.index += 1
-            if (self.index - 1) % self.args.shards + 1 == self.args.shard:
+            shard = 1 if path == GUARD_SUITE else (self.index - 1) % self.args.shards + 1
+            if shard == self.args.shard:
                 self.count += 1
                 yield path
 
@@ -190,7 +193,7 @@ class Gates:
                 self.tail('hxprobe-prepare')
                 return 1, 'HxStore worker preparation failed'
         before = tree_fingerprint()
-        eligible = list(self.select(gate_programs(), '.py'))
+        eligible = sorted(self.select(gate_programs(), '.py'), key=lambda path: path != GUARD_SUITE)
         timeout = self.args.timeout * self.args.jobs
         os.environ.update(CI_TIMEOUT_HELPER=self.args.timeout_helper,
                           CI_SELFTEST_TIMEOUT_SECONDS=str(self.args.timeout),
