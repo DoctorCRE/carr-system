@@ -240,10 +240,11 @@ async function engineWatchFixture(t, { activate = true } = {}) {
     watchIds.push(watch.id);
     return watch;
   };
-  const sweep = (minute, on = true) => sweepSubjectWatches({ scheduledTime: Date.UTC(2027, 1, 1, 12, minute) }, {
+  const sweep = (minute, on = true, cutover) => sweepSubjectWatches({ scheduledTime: Date.UTC(2027, 1, 1, 12, minute) }, {
     DATABASE_URL_WRITER: writer.href, ENGINE_URL: 'https://engine.example.test',
     ENGINE_ACCESS_CLIENT_ID: 'test-client', ENGINE_ACCESS_CLIENT_SECRET: 'test-secret',
     ...(on ? { ENGINE_DEAL_WATCH_CHANGES: 'true' } : {}),
+    ...(cutover ? { ENGINE_DEAL_WATCH_CUTOVER_SNAPSHOT: cutover } : {}),
   }, pg.Pool);
   if (activate) await sweep(0);
   return { db, actor, addWatch, sweep };
@@ -750,4 +751,179 @@ async function legacyReply(db, deal) {
     from public.actor where slug='dell'
   `, [deal, id]);
   return id;
+}
+
+
+const snapshot = async db => (await db.query('select pg_current_snapshot()::text as value')).rows[0].value;
+
+function snapshotResponse(deal, next_snapshot, changes = []) {
+  return Response.json({ kind: 'deal', id: deal, deal_id: deal, next_snapshot, changes });
+}
+
+async function engineReceiptKeys(db, id) {
+  return (await db.query(`
+    select semantic_key from ops.subject_watch_change where watch_generation_id=$1 order by id
+  `, [id])).rows.map(row => row.semantic_key).sort();
+}
+
+test('snapshot intake delivers B while A is open and delivers A once after it commits', async t => {
+  const { db, addWatch, sweep } = await engineWatchFixture(t);
+  await db.query('create table public.watch_test_commits (id bigint, xid xid8 default pg_current_xact_id())');
+  const a = new pg.Client({ connectionString: engineDsn });
+  const b = new pg.Client({ connectionString: engineDsn });
+  await Promise.all([a.connect(), b.connect()]);
+  t.after(async () => {
+    await Promise.all([a.end(), b.end()]);
+    const cleanup = new pg.Client({ connectionString: engineDsn });
+    await cleanup.connect();
+    try { await cleanup.query('drop table public.watch_test_commits'); }
+    finally { await cleanup.end(); }
+  });
+  await a.query('begin');
+  const { xid: aXid } = (await a.query('select pg_current_xact_id()::text as xid')).rows[0];
+  const cutover = await snapshot(db);
+  const { id, deal } = await addWatch('Synthetic concurrent phase moves');
+  let firstBatchCursor;
+  const requests = [];
+  const moves = {
+    1: phaseMove(deal, '1', -1, 'touring', 'negotiation'),
+    2: phaseMove(deal, '2', 0, null, 'touring'),
+  };
+  t.mock.method(globalThis, 'fetch', async target => {
+    const after = target.searchParams.get('after_snapshot');
+    requests.push(after);
+    if (after === null) return engineWatchResponse(deal, []);
+    if (after === 'initial') return snapshotResponse(deal, await snapshot(db));
+    const { rows: [{ cursor, ids }] } = await db.query(`
+      select pg_current_snapshot()::text as cursor, array(
+        select id from public.watch_test_commits where not pg_visible_in_snapshot(xid,$1::pg_snapshot)
+      ) as ids
+    `, [after]);
+    firstBatchCursor ??= cursor;
+    return snapshotResponse(deal, cursor, ids.flatMap(id => moves[id]));
+  });
+  await b.query('begin; insert into public.watch_test_commits(id) values(2); commit');
+  await sweep(5, true, cutover);
+  assert.deepEqual(await engineReceiptKeys(db, id), ['engine:2']);
+  assert.ok(requests.includes('initial'));
+  assert.ok(firstBatchCursor.split(':')[2].split(',').includes(aXid));
+
+  await a.query('insert into public.watch_test_commits(id) values(1); commit');
+  await sweep(10, true, cutover);
+  await sweep(15, true, cutover);
+  assert.ok(requests.includes(firstBatchCursor));
+  assert.deepEqual(await engineReceiptKeys(db, id), ['engine:1', 'engine:2']);
+});
+
+test('an existing engine watch drains from its timestamp floor, then reads from the configured cutover', async t => {
+  const { db, addWatch, sweep } = await engineWatchFixture(t);
+  const { id, deal } = await addWatch('Synthetic cutover watch');
+  t.mock.method(globalThis, 'fetch', async () =>
+    engineWatchResponse(deal, phaseMove(deal, '1', 3, null, 'touring')));
+  await sweep(5);
+  assert.deepEqual(await engineReceiptKeys(db, id), ['engine:1']);
+  const cutover = '10:10:';
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async target => {
+    const after = target.searchParams.get('after_snapshot');
+    if (after === null) {
+      requests.push(new Date(target.searchParams.get('since')).toISOString());
+      return engineWatchResponse(deal, [
+        ...phaseMove(deal, '1', 3, null, 'touring'),
+        ...phaseMove(deal, '2', 6, 'touring', 'negotiation'),
+      ]);
+    }
+    requests.push(after);
+    if (after !== cutover) return snapshotResponse(deal, '12:12:');
+    return snapshotResponse(deal, '11:11:', [
+      ...phaseMove(deal, '2', 6, 'touring', 'negotiation'),
+      ...phaseMove(deal, '3', -2, 'negotiation', 'legal'),
+    ]);
+  });
+  await sweep(10, true, cutover);
+  await sweep(15, true, cutover);
+  await sweep(20, true, cutover);
+  assert.deepEqual(requests, ['2027-02-01T12:00:00.000Z', cutover, '11:11:']);
+  assert.deepEqual(await engineReceiptKeys(db, id), ['engine:1', 'engine:2', 'engine:3']);
+});
+
+test('a failed second receipt chunk leaves the cursor and retry writes each change once', async t => {
+  const { db, addWatch, sweep } = await engineWatchFixture(t);
+  const { id, deal } = await addWatch('Synthetic watch with a large snapshot batch');
+  const cutover = '10:10:';
+  const complete = '12:12:';
+  const changes = Array.from({ length: 101 }, (_, index) =>
+    phaseMove(deal, String(index + 1000), 6, 'touring', 'negotiation')).flat();
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async target => {
+    const after = target.searchParams.get('after_snapshot');
+    requests.push(after);
+    if (after === null) return engineWatchResponse(deal, []);
+    if (after === 'initial' || after === complete) return snapshotResponse(deal, complete);
+    return snapshotResponse(deal, complete, changes);
+  });
+  await db.query(`
+    create function ops.watch_test_fail_chunk() returns trigger language plpgsql as $$
+    begin
+      if new.semantic_key='engine:1100' then raise exception 'synthetic second chunk failure'; end if;
+      return new;
+    end $$;
+    create trigger watch_test_fail_chunk before insert on ops.subject_watch_change
+      for each row execute function ops.watch_test_fail_chunk();
+  `);
+  try {
+    await sweep(5, true, cutover);
+    await sweep(10, true, cutover);
+    assert.equal((await engineReceiptKeys(db, id)).length, 100);
+    assert.ok(!requests.includes(complete));
+  } finally {
+    await db.query('drop trigger watch_test_fail_chunk on ops.subject_watch_change; drop function ops.watch_test_fail_chunk()');
+  }
+  await sweep(15, true, cutover);
+  await sweep(20, true, cutover);
+  assert.equal(requests.at(-1), complete);
+  assert.deepEqual(await engineReceiptKeys(db, id), Array.from({ length: 101 }, (_, index) => 'engine:' + (index + 1000)));
+});
+
+for (const action of ['pause', 'resume', 'delete', 'advance']) {
+  test(`an in-flight batch cannot overwrite a watch after ${action}`, async t => {
+    const { db, addWatch, sweep } = await engineWatchFixture(t);
+    const { id, deal } = await addWatch('Synthetic watch with an in-flight read');
+    const cutover = '10:10:';
+    const requests = [];
+    let race = false;
+    let competing = false;
+    t.mock.method(globalThis, 'fetch', async target => {
+      const after = target.searchParams.get('after_snapshot');
+      requests.push(after);
+      if (after === null) return engineWatchResponse(deal, []);
+      if (after === 'initial') return snapshotResponse(deal, await snapshot(db));
+      if (competing) return snapshotResponse(deal, '20:20:');
+      if (!race) return snapshotResponse(deal, '11:11:');
+      race = false;
+      if (action === 'delete') await db.query('delete from ops.subject_watch_v2_subscription where id=$1', [id]);
+      else if (action !== 'advance') {
+        await db.query("update ops.subject_watch_v2_subscription set state='paused',lifecycle_version=2 where id=$1", [id]);
+        if (action === 'resume') await db.query(
+          "update ops.subject_watch_v2_subscription set state='watching',lifecycle_version=3 where id=$1", [id],
+        );
+      }
+      if (action === 'resume' || action === 'advance') {
+        competing = true;
+        await sweep(20, true, cutover);
+        competing = false;
+      }
+      return snapshotResponse(deal, '99:99:', phaseMove(deal, '1', 6, null, 'touring'));
+    });
+    await sweep(5, true, cutover);
+    await sweep(10, true, cutover);
+    race = true;
+    await sweep(15, true, cutover);
+    assert.equal(race, false);
+    assert.deepEqual(await engineReceiptKeys(db, id), []);
+    if (action === 'resume' || action === 'advance') {
+      await sweep(25, true, cutover);
+      assert.equal(requests.at(-1), '20:20:');
+    }
+  });
 }
