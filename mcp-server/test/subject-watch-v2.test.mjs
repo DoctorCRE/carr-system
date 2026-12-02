@@ -768,26 +768,33 @@ async function engineReceiptKeys(db, id) {
   `, [id])).rows.map(row => row.semantic_key).sort();
 }
 
-test('a lifecycle floor captured before Engine cutover still drains pre-cutover moves', async t => {
-  const { db, addWatch, sweep } = await engineWatchFixture(t);
-  const { id, deal } = await addWatch('Synthetic watch before Engine cutover', { subscribedAt: '2027-02-01T12:02:00Z' });
-  const { rows: [{ precedes }] } = await db.query(`
-    select pg_snapshot_xmax(snapshot)<pg_snapshot_xmax(pg_current_snapshot()) as precedes
-    from ops.subject_watch_engine_floor where watch_id=$1
-  `, [id]);
-  assert.equal(precedes, true);
-  const cutover = await snapshot(db);
-  t.mock.method(globalThis, 'fetch', async target => target.searchParams.has('after_snapshot')
-    ? snapshotResponse(deal, await snapshot(db))
-    : engineWatchResponse(deal, [
-      ...phaseMove(deal, '1', 1, null, 'touring'),
-      ...phaseMove(deal, '2', 3, 'touring', 'negotiation'),
-    ].filter(change => Date.parse(change.changed_at) >= Date.parse(target.searchParams.get('since')))));
+for (const state of ['watching', 'paused']) {
+  test(`a ${state === 'watching' ? 'new' : 'resumed'} watch reads from its lifecycle snapshot independently of cutover`, async t => {
+    const { db, addWatch, sweep } = await engineWatchFixture(t);
+    const { id, deal } = await addWatch('Synthetic watch after Engine cutover', { state });
+    if (state === 'paused') {
+      await db.query("update ops.subject_watch_v2_subscription set state='watching',lifecycle_version=2 where id=$1", [id]);
+    }
+    const { rows: [{ snapshot: initial }] } = await db.query(
+      'select snapshot::text from ops.subject_watch_engine_floor where watch_id=$1', [id],
+    );
+    const ahead = '1000000000:1000000000:';
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async target => {
+      const after = target.searchParams.get('after_snapshot');
+      requests.push(after);
+      if (after === 'initial') return snapshotResponse(deal, await snapshot(db));
+      if (after === initial) {
+        return snapshotResponse(deal, await snapshot(db), phaseMove(deal, '1', 3, null, 'touring'));
+      }
+      return new Response(null, { status: 400 });
+    });
 
-  await sweep(5, true, cutover);
-  await sweep(10, true, cutover);
-  assert.deepEqual(await engineReceiptKeys(db, id), ['engine:2']);
-});
+    await sweep(5, true, ahead);
+    assert.deepEqual(requests, ['initial', initial]);
+    assert.deepEqual(await engineReceiptKeys(db, id), ['engine:1']);
+  });
+}
 
 test('a delayed cutover sweep drains a move newer than its scheduled time', async t => {
   const { db, addWatch, sweep } = await engineWatchFixture(t);
@@ -852,19 +859,22 @@ test('an equal-xmax lifecycle floor skips the prior commit and delivers the late
   await b.query('insert into public.watch_test_cutover_commits(id) values(2)');
   const { id } = await addWatch('Synthetic equal-xmax watch', { deal, subscribedAt: '2027-02-01T12:02:00Z' });
   const { rows: [floor] } = await db.query(`
-    select pg_snapshot_xmax(snapshot)=pg_snapshot_xmax($2::pg_snapshot) as same_xmax,
+    select snapshot::text as initial, pg_snapshot_xmax(snapshot)=pg_snapshot_xmax($2::pg_snapshot) as same_xmax,
       pg_visible_in_snapshot($3::xid8,snapshot) and not pg_visible_in_snapshot($3::xid8,$2::pg_snapshot) as early_commit,
       $4::xid8 in (select pg_snapshot_xip(snapshot)) as late_pending
     from ops.subject_watch_engine_floor where watch_id=$1
   `, [id, cutover, aXid, bXid]);
-  assert.deepEqual(floor, { same_xmax: true, early_commit: true, late_pending: true });
+  const { initial, ...visibility } = floor;
+  assert.deepEqual(visibility, { same_xmax: true, early_commit: true, late_pending: true });
 
   const moves = {
     1: phaseMove(deal, '1', 1, null, 'touring'),
     2: phaseMove(deal, '2', 1, 'touring', 'negotiation'),
   };
+  const requests = [];
   t.mock.method(globalThis, 'fetch', async target => {
     const after = target.searchParams.get('after_snapshot');
+    requests.push(after);
     if (after === 'initial') return snapshotResponse(deal, await snapshot(db));
     const { rows: [{ cursor, ids }] } = await db.query(`
       select pg_current_snapshot()::text as cursor, array(
@@ -879,6 +889,7 @@ test('an equal-xmax lifecycle floor skips the prior commit and delivers the late
   });
 
   await sweep(5, true, cutover);
+  assert.deepEqual(requests, ['initial', initial]);
   assert.deepEqual(await engineReceiptKeys(db, id), []);
   await b.query('commit');
   await sweep(10, true, cutover);
