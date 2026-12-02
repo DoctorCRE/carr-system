@@ -768,6 +768,67 @@ async function engineReceiptKeys(db, id) {
   `, [id])).rows.map(row => row.semantic_key).sort();
 }
 
+test('a lifecycle floor captured before Engine cutover still drains pre-cutover moves', async t => {
+  const { db, addWatch, sweep } = await engineWatchFixture(t);
+  const { id, deal } = await addWatch('Synthetic watch before Engine cutover', { subscribedAt: '2027-02-01T12:02:00Z' });
+  const { rows: [{ precedes }] } = await db.query(`
+    select pg_snapshot_xmax(snapshot)<pg_snapshot_xmax(pg_current_snapshot()) as precedes
+    from ops.subject_watch_engine_floor where watch_id=$1
+  `, [id]);
+  assert.equal(precedes, true);
+  const cutover = await snapshot(db);
+  t.mock.method(globalThis, 'fetch', async target => target.searchParams.has('after_snapshot')
+    ? snapshotResponse(deal, await snapshot(db))
+    : engineWatchResponse(deal, [
+      ...phaseMove(deal, '1', 1, null, 'touring'),
+      ...phaseMove(deal, '2', 3, 'touring', 'negotiation'),
+    ].filter(change => Date.parse(change.changed_at) >= Date.parse(target.searchParams.get('since')))));
+
+  await sweep(5, true, cutover);
+  await sweep(10, true, cutover);
+  assert.deepEqual(await engineReceiptKeys(db, id), ['engine:2']);
+});
+
+test('a delayed cutover sweep drains a move newer than its scheduled time', async t => {
+  const { db, addWatch, sweep } = await engineWatchFixture(t);
+  const { id, deal } = await addWatch('Synthetic watch with a delayed cutover sweep');
+  t.mock.method(globalThis, 'fetch', async () => engineWatchResponse(deal, []));
+  await sweep(1);
+  const cutover = await snapshot(db);
+  t.mock.method(globalThis, 'fetch', async target => target.searchParams.has('after_snapshot')
+    ? snapshotResponse(deal, await snapshot(db))
+    : engineWatchResponse(deal, phaseMove(deal, '1', 6, null, 'touring')));
+
+  await sweep(5, true, cutover);
+  await sweep(10, true, cutover);
+  assert.deepEqual(await engineReceiptKeys(db, id), ['engine:1']);
+});
+
+test('an Engine-rejected cutover leaves a watch able to drain after the setting is corrected', async t => {
+  const { db, addWatch, sweep } = await engineWatchFixture(t);
+  const { id, deal } = await addWatch('Synthetic watch with an invalid cutover');
+  t.mock.method(globalThis, 'fetch', async () => engineWatchResponse(deal, []));
+  await sweep(1);
+  const cutover = await snapshot(db);
+  const ahead = '1000000000:1000000000:';
+  t.mock.method(globalThis, 'fetch', async target => {
+    const after = target.searchParams.get('after_snapshot');
+    if (after === null) return engineWatchResponse(deal, phaseMove(deal, '1', 3, null, 'touring'));
+    const { rows: [{ valid }] } = await db.query(
+      'select pg_snapshot_xmax($1::pg_snapshot)<=pg_snapshot_xmax(pg_current_snapshot()) as valid', [after]);
+    return valid ? snapshotResponse(deal, await snapshot(db)) : new Response(null, { status: 400 });
+  });
+  const cursor = async () => (await db.query(
+    'select snapshot::text from ops.subject_watch_engine_delivery where watch_id=$1', [id]
+  )).rows[0].snapshot;
+
+  await sweep(5, true, ahead);
+  assert.equal(await cursor(), null);
+  await sweep(10, true, cutover);
+  assert.equal(await cursor(), cutover);
+  assert.deepEqual(await engineReceiptKeys(db, id), ['engine:1']);
+});
+
 test('snapshot intake delivers B while A is open and delivers A once after it commits', async t => {
   const { db, addWatch, sweep } = await engineWatchFixture(t);
   await db.query('create table public.watch_test_commits (id bigint, xid xid8 default pg_current_xact_id())');
