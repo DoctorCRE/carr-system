@@ -240,12 +240,20 @@ function readDealWatchField(value: unknown) {
   return { change_id, table_name, action, field, old_value, new_value, actor, for_user, changed_at };
 }
 
-type EngineWatchRead = { status: "ok"; changes: ReturnType<typeof readDealWatchField>[] } | { status: "missing" };
+type WatchPosition = { since: string } | { after_snapshot: string };
+export type EngineWatchRead =
+  | { status: "ok"; changes: ReturnType<typeof readDealWatchField>[]; next_snapshot: string | null }
+  | { status: "missing" };
+
+export function isEngineWatchSnapshot(value: unknown): value is string {
+  return typeof value === "string" && /^[1-9]\d{0,19}:[1-9]\d{0,19}:(?:[1-9]\d{0,19}(?:,[1-9]\d{0,19})*)?$/.test(value);
+}
 
 export async function readEngineDealWatch(
   env: EngineEnv,
   watch: DealWatchTarget,
   timeout: number,
+  position: WatchPosition = watch,
 ): Promise<EngineWatchRead> {
   const { target, headers } = engineJobRequest(
     env,
@@ -254,7 +262,8 @@ export async function readEngineDealWatch(
     watch.subscriber,
   );
   target.searchParams.set("subscriber", watch.subscriber);
-  target.searchParams.set("since", watch.since);
+  if ("after_snapshot" in position) target.searchParams.set("after_snapshot", position.after_snapshot);
+  else target.searchParams.set("since", position.since);
   const response = await fetch(target, { headers, redirect: "manual", signal: AbortSignal.timeout(timeout) }).catch(
     () => {
       throw new Error("engine_watch_unavailable");
@@ -277,9 +286,16 @@ export async function readEngineDealWatch(
     !Array.isArray(payload.changes)
   )
     throw new Error("invalid_engine_watch_response");
+  const snapshot = "after_snapshot" in position ? payload.next_snapshot : null;
+  if (
+    "after_snapshot" in position &&
+    (!isEngineWatchSnapshot(snapshot) || (position.after_snapshot === "initial" && payload.changes.length > 0))
+  )
+    throw new Error("invalid_engine_watch_snapshot");
   return {
     status: "ok",
     changes: payload.changes.map(readDealWatchField),
+    next_snapshot: isEngineWatchSnapshot(snapshot) ? snapshot : null,
   };
 }
 

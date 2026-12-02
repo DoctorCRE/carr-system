@@ -753,7 +753,6 @@ async function legacyReply(db, deal) {
   return id;
 }
 
-
 const snapshot = async db => (await db.query('select pg_current_snapshot()::text as value')).rows[0].value;
 
 function snapshotResponse(deal, next_snapshot, changes = []) {
@@ -850,6 +849,8 @@ test('an existing engine watch drains from its timestamp floor, then reads from 
 test('a failed second receipt chunk leaves the cursor and retry writes each change once', async t => {
   const { db, addWatch, sweep } = await engineWatchFixture(t);
   const { id, deal } = await addWatch('Synthetic watch with a large snapshot batch');
+  t.mock.method(globalThis, 'fetch', async () => engineWatchResponse(deal, []));
+  await sweep(1);
   const cutover = '10:10:';
   const complete = '12:12:';
   const changes = Array.from({ length: 101 }, (_, index) =>
@@ -889,6 +890,8 @@ for (const action of ['pause', 'resume', 'delete', 'advance']) {
   test(`an in-flight batch cannot overwrite a watch after ${action}`, async t => {
     const { db, addWatch, sweep } = await engineWatchFixture(t);
     const { id, deal } = await addWatch('Synthetic watch with an in-flight read');
+    t.mock.method(globalThis, 'fetch', async () => engineWatchResponse(deal, []));
+    await sweep(1);
     const cutover = '10:10:';
     const requests = [];
     let race = false;
@@ -927,3 +930,28 @@ for (const action of ['pause', 'resume', 'delete', 'advance']) {
     }
   });
 }
+
+
+test('reapplying the snapshot migration preserves an established watch cursor', async t => {
+  const { db, addWatch, sweep } = await engineWatchFixture(t);
+  const { id, deal } = await addWatch('Synthetic migration rerun watch');
+  const cutover = await snapshot(db);
+  t.mock.method(globalThis, 'fetch', async target => target.searchParams.has('after_snapshot')
+    ? snapshotResponse(deal, cutover)
+    : engineWatchResponse(deal, []));
+  await sweep(5, true, cutover);
+  const cursor = async () => (await db.query(`
+    select snapshot::text, floor_snapshot::text from ops.subject_watch_engine_delivery where watch_id=$1
+  `, [id])).rows[0];
+  const before = await cursor();
+  assert.equal(before.snapshot, cutover);
+  const migration = readFileSync(new URL('../../migrations/1191_subject_watch_snapshot_cursor.sql', import.meta.url), 'utf8');
+  await db.query('begin');
+  try {
+    await db.query(migration);
+    await db.query(migration);
+    assert.deepEqual(await cursor(), before);
+  } finally {
+    await db.query('rollback');
+  }
+});
