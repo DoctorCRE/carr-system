@@ -1,5 +1,6 @@
 // Validate and admit Doc skill push notifications.
 import { isKnownPartner } from "./partner-slugs.ts";
+import { type WakeContext, type WakeEnvironment, wakePushOutbox } from "./web-push-outbox.ts";
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const DESTINATION =
@@ -65,4 +66,15 @@ export async function admitDocSkillPush(client: AdmissionClient, event: unknown)
   );
   if (!row) throw new Error("push_store_unavailable");
   return row.result;
+}
+
+export async function deliverDocSkillPush(
+  client: AdmissionClient,
+  event: unknown,
+  env: WakeEnvironment,
+  ctx: WakeContext,
+): Promise<Admission> {
+  const admission = await admitDocSkillPush(client, event);
+  if (admission.admitted > 0 || admission.replayed) wakePushOutbox(env, ctx);
+  return admission;
 }

@@ -364,11 +364,23 @@ class_name = "PhoneAudioHandoff"
 tag = "phone-audio-handoff-v1"
 new_sqlite_classes = ["PhoneAudioHandoff"]
 
+[[durable_objects.bindings]]
+name = "WEB_PUSH_OUTBOX"
+class_name = "WebPushOutbox"
+
+[[env.staging.durable_objects.bindings]]
+name = "WEB_PUSH_OUTBOX"
+class_name = "WebPushOutbox"
+
+[[migrations]]
+tag = "web-push-outbox-v1"
+new_sqlite_classes = ["WebPushOutbox"]
+
 [build]
 command = "node ../ops/scac-mutation-inventory.ts"
 
 [triggers]
-crons = ["* * * * *"]
+crons = ["*/5 * * * *"]
 
 [env.staging.triggers]
-crons = ["* * * * *"]
+crons = ["*/5 * * * *"]

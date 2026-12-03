@@ -76,10 +76,30 @@ test("durable outbox lifecycle and concurrent consumers on real PostgreSQL", asy
       await c.query(`create role ${role}`);
     await c.query(await readFile(new URL("../../migrations/1163_web_push_registry.sql", import.meta.url), "utf8"));
     await c.query(await readFile(new URL("../../migrations/1170_web_push_outbox.sql", import.meta.url), "utf8"));
+    await c.query(
+      await readFile(new URL("../../migrations/1192_web_push_outbox_next_due.sql", import.meta.url), "utf8"),
+    );
     await c.query("insert into ops.web_push_session values($1,$2,false)", ["a".repeat(64), actor]);
     await c.query(
       "insert into ops.web_push_subscription(installation_id,actor_id,session_hash,generation,state) values($1,$2,$3,1,'revoked')",
       [installation, actor, "a".repeat(64)],
+    );
+    await t.test(
+      "next alarm time tracks due work and interrupted attempt leases, and ignores terminal rows",
+      async () => {
+        await reset();
+        assert.equal(await sql("next_due"), null);
+        const inFlight = await enqueue();
+        await sql("claim");
+        const held = await enqueue();
+        await c.query("update ops.web_push_outbox set lease_until='2026-01-01T00:10:00Z' where id=$1", [inFlight]);
+        await c.query("update ops.web_push_outbox set due_at='2026-01-01T00:20:00Z', state='held' where id=$1", [held]);
+        assert.equal(await sql("next_due"), Date.parse("2026-01-01T00:10:00Z"));
+        await c.query("update ops.web_push_outbox set due_at='2026-01-01T00:05:00Z' where id=$1", [held]);
+        assert.equal(await sql("next_due"), Date.parse("2026-01-01T00:05:00Z"));
+        await c.query("update ops.web_push_outbox set state='failed'");
+        assert.equal(await sql("next_due"), null);
+      },
     );
     await t.test("unique notification installation and generation", async () => {
       await reset();

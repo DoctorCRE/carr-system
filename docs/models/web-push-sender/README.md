@@ -6,7 +6,7 @@ Card: WR617.S1.J269
 
 The data shape is an outbox row unique on notification, installation and subscription generation, plus an immutable attempt identity and increasing attempt number. PostgreSQL owns policy, due work, claims, attempts and provider/key circuits. The sender owns encrypted HTTP submission. Existing authenticated registry verbs supply identity and generation fencing. `read-web-push-delivery-status-v1` returns the owner's latest 100 deliveries through `web-push-delivery.v1`. It exposes neither endpoints nor keys.
 
-Two designs were considered. Adding a queue service would add another persistence and replay authority. The selected Postgres outbox keeps claim, rate reservations, fencing and settlement behind one command interface. No source admission producer is enabled. Slices 6 and 7 must insert outbox intent within their source transaction, retaining canonical notification ownership and exact target references. Application roles have no direct table grants.
+Two designs were considered. Adding a queue service would add another persistence and replay authority. The selected Postgres outbox keeps claim, rate reservations, fencing and settlement behind one command interface. Doc skill notifications commit outbox intent with the notification, retaining canonical ownership and exact target references. Application roles have no direct table grants.
 
 At present and 10x load, scheduled work remains at most four candidate claims per invocation and four persisted attempts per minute across concurrent consumers. Submission is serial. One database connection is used. Actor limits are twelve distinct logical notifications per rolling hour and forty per rolling day. Retries consume the global attempt budget. The first bottleneck is queue age during bursts and registry lock contention. Status exposes creation, due and expiry timestamps. There is no N+1 scan over subscriptions. The due index bounds candidate selection; rate queries use the attempt-time index. Historical retention remains a separate operational concern.
 
@@ -22,7 +22,9 @@ The pinned `@block65/webcrypto-web-push` 2.0.0 builds RFC 8291 encrypted request
 
 Private VAPID material comes only from Worker secret `WEB_PUSH_VAPID_PRIVATE_KEY`. Public key and subject use `VAPID_PUBLIC_KEY` and `WEB_PUSH_VAPID_SUBJECT`. `WEB_PUSH_ENABLED` must equal `true` and all bindings must exist before a database connection is opened. This PR provisions no secrets and does not activate sending. Encryption tests generate throwaway keys. The envelope contains schema version, notification UUID, target reference and a fixed generic category. Endpoint allowlisting matches the registry. Redirects refuse. Logs contain a fixed event and correlation UUID; SQL comments carry the same UUID. No provider response body, endpoint, key or source detail is logged.
 
-The minute cron also hosts existing watch work, retaining its five-minute cadence. There is no KV, R2, AI, recursive invocation or unbounded retry work. The current spend doctrine is `cloudflare-edge-sop#06-observability-and-cost`, section `f04bdffb-e70e-464a-90d1-6e4b80d7b44c`, version 1, hash `d794fe7ca190ac398979dd314f10e2f56fd74b6b3057e6a79f851708f611710b`. It requires bounded retries, backoff, correlation IDs, sensitive-data-free logs and low-threshold usage notifications to both partners. Cloudflare has no hard spend cap. Account usage-alert settings are unverified in this source-only job.
+After Doc skill admission commits, the Worker uses `waitUntil` to wake a single Durable Object per environment. The object runs one bounded drain at a time and sets its next alarm from the earliest pending or held due time or in-flight attempt lease. It keeps a 60-second recovery alarm during each drain and clears the alarm when the outbox has no work. A concurrent admission triggers a follow-up drain if it overlaps an active drain.
+
+The existing five-minute deal-watch trigger also asks the Durable Object to reconcile the outbox. Each tick runs a bounded drain or joins the drain in progress. This recovers rows committed before a failed wake, including when another row already has a later alarm. Alarms still wake the sender at the database's retry times. There is no KV, R2, AI or recursive invocation. The current spend doctrine is `cloudflare-edge-sop#06-observability-and-cost`, section `f04bdffb-e70e-464a-90d1-6e4b80d7b44c`, version 1, hash `d794fe7ca190ac398979dd314f10e2f56fd74b6b3057e6a79f851708f611710b`. It requires bounded retries, backoff, correlation IDs, sensitive-data-free logs and low-threshold usage notifications to both partners. Cloudflare has no hard spend cap. Account usage-alert settings are unverified in this source-only job.
 
 ## Lifecycle and verification
 
@@ -47,6 +49,8 @@ Regenerate in a scratch directory. Copy `PushSender.tla`, `PushSender.cfg` and `
 | Circuit open to probe to closed | Transient circuit recovery test |
 | Duplicate or stale attempt | Unique triple, concurrent consumer, stale settlement and eight `preflight/settle refuses absent/null/wrong/expired attempt token without effects` tests |
 | Status metadata | Real response-schema validation and secret-redaction test |
+| Committed enqueue to active drain | Admission `waitUntil` test with controlled HTTP |
+| Scheduled retry and idle alarm removal | Fake-clock alarm test and PostgreSQL next-due test |
 | Database unavailable or scheduler disabled | No-submission tests |
 
 ## Design and debt pass
