@@ -94,8 +94,8 @@
   },
   "assurance_slice": {
     "schema_version": "assurance-slice-contract.v1",
-    "contract_digest": "sha256:27e546500d89d40216d73d2a731812493e5afedfb6ba033ca43f79f7a4482398",
-    "ownership_contract_digest": "sha256:cff128188a1c794aa4d6b4ec030a9db7488d7f9146bab47e631b8cb3b8e3ea1c",
+    "contract_digest": "sha256:b244f94d8c713b548ec456977f50a17ccdb4fbeba8f2569901c80f715eef4bb3",
+    "ownership_contract_digest": "sha256:0395fe73488fbe3c91b5e6cb3710e9a0611e4bcfd5ae105b875db2049555428c",
     "work_request": {
       "id": "wr:assurance-kernel",
       "state_version": 3,
@@ -178,7 +178,7 @@
           },
           "dependency_lock": {
             "path": "requirements.lock",
-            "digest": "sha256:22bf1d8869403b0690ad1eb30fd398e1d9a066843fe30442fbfdfe04d76fea48"
+            "digest": "sha256:790bddb3f9b8f362dd522c8ead616ac09fa02259d60f78779e216815745b5d65"
           }
         },
         "check_profile_ref": "check-profile:assurance-compiler-v1",

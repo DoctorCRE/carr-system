@@ -9,14 +9,18 @@ import subprocess
 import sys
 from threading import Event, Thread
 from time import monotonic, sleep
-from typing import ContextManager, Protocol
+from typing import TYPE_CHECKING, ContextManager, Protocol
 from urllib.parse import urlencode, urlsplit
 
 from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
-from lib.engine_mail import job_connection
-from lib.outlook_settings import load_settings
+if TYPE_CHECKING or __package__:
+    from .engine_mail import job_connection
+    from .outlook_settings import load_settings
+else:
+    from engine_mail import job_connection
+    from outlook_settings import load_settings
 
 
 HEARTBEAT = 30

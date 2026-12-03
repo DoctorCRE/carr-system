@@ -28,6 +28,19 @@ class SettingsTest(unittest.TestCase):
         self.repo = self.home / 'repo'
         self.path = write_settings(self.home, self.repo)
 
+    def test_settings_imports_from_the_repo_root_or_the_lib_directory(self):
+        source = """
+from importlib import import_module
+import sys
+sys.path.insert(0, sys.argv[1])
+import_module(sys.argv[2])
+"""
+        for path, name in ((ROOT, 'lib.outlook_settings'), (ROOT / 'lib', 'outlook_settings')):
+            with self.subTest(module=name):
+                result = subprocess.run([sys.executable, '-I', '-B', '-c', source, str(path), name],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_reads_account_profile_owner_and_credential_pointers_without_opening_credentials(self):
         settings = load_settings(self.home)
         self.assertEqual(settings.owner, 'fixture-owner')

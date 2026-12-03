@@ -21,7 +21,8 @@ class ScheduledRunTests(unittest.TestCase):
         self.root = Path(temporary.name)
         for name in ("bin/run-scheduled.sh", "tools/ops-spool.py", "tools/job-watchdog.py",
                      "ops/config/job-watchdog.json", "lib/job_watchdog.py", "lib/local_jobs.py",
-                     "lib/email_outcomes.py", "lib/outlook_settings.py", "lib/launchd_hold.py"):
+                     "lib/email_outcomes.py", "lib/outlook_settings.py", "lib/launchd_calendar.py",
+                     "lib/launchd_hold.py"):
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, target)

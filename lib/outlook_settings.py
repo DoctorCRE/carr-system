@@ -10,9 +10,13 @@ import re
 import stat
 import subprocess
 import sys
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from lib.launchd_calendar import calendar_for_interval
+if TYPE_CHECKING or __package__:
+    from .launchd_calendar import calendar_for_interval
+else:
+    from launchd_calendar import calendar_for_interval
 
 
 class SettingsError(ValueError):

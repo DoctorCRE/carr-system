@@ -32,14 +32,18 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Callable, Optional, TypedDict
+from typing import TYPE_CHECKING, Callable, Optional, TypedDict
 import urllib.error
 from urllib.parse import quote
 import urllib.request
 import uuid
 
-from lib import email_links
-from lib.credential_file import read_env_file
+if TYPE_CHECKING or __package__:
+    from . import email_links
+    from .credential_file import read_env_file
+else:
+    import email_links
+    from credential_file import read_env_file
 
 FULL_TEXT_WAIT = timedelta(hours=2)
 KEEP = timedelta(days=30)
