@@ -134,6 +134,12 @@ settings.require_repo(repo)
 
 from lib.outlook_helper import install_helper
 
+if settings.engine_outbox:
+    try:
+        import websockets.sync.client
+    except ImportError:
+        raise SystemExit('install-outlook-intake: install requirements.lock in the Outlook runtime virtualenv')
+
 install_helper(settings, rebuild_helper=args.rebuild_helper)
 
 if 'outbox' in settings.services:

@@ -355,14 +355,24 @@ int close(int fd) {
     def test_helper_launches_only_fixed_intake_and_outbox_commands(self):
         (self.root / 'bin').mkdir()
         (self.root / 'bin/run-scheduled.sh').write_text('printf "%s\\n" "$@"\nexit 23\n')
-        for service, mode, tail in (
-                ('intake', '--run-intake', ['-c', 'from lib.outlook_intake import main; raise SystemExit(main())']),
-                ('outbox', '--run-outbox', ['-m', 'lib.outlook_outbox'])):
-            with self.subTest(service=service):
-                result = self.copy(mode, cwd=self.root)
-                self.assertEqual(result.returncode, 23)
-                self.assertEqual(result.stdout.decode().splitlines(), [f'outlook-{service}',
-                    f'outlook.{service}', str(self.root / '.venv/bin/python'), *tail])
+        python = self.root / '.venv/bin/python'
+        python.parent.mkdir(parents=True)
+        python.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit 24\n')
+        python.chmod(0o700)
+
+        intake = self.copy('--run-intake', cwd=self.root)
+        self.assertEqual(intake.returncode, 23)
+        self.assertEqual(intake.stdout.decode().splitlines(), ['outlook-intake',
+            'outlook.intake', str(python), '-c',
+            'from lib.outlook_intake import main; raise SystemExit(main())'])
+
+        outbox = self.copy('--run-outbox', cwd=self.root)
+        self.assertEqual(outbox.returncode, 23)
+        self.assertEqual(outbox.stdout.decode().splitlines(), ['outlook-outbox',
+            'outlook.outbox', str(python), '-m', 'lib.outlook_outbox'])
+        listener = self.copy('--listen-outbox', cwd=self.root)
+        self.assertEqual(listener.returncode, 24)
+        self.assertEqual(listener.stdout.decode().splitlines(), ['-m', 'lib.outlook_outbox_live'])
         self.assertNotEqual(self.copy('--run-outbox', '/tmp/command').returncode, 0)
 
     def test_runtime_refuses_a_settings_profile_that_differs_from_the_granted_binary(self):
@@ -798,12 +808,30 @@ else:
         result = self.install()
         plist = plistlib.loads(rendered.read_bytes())
         self.assertEqual(plist['WorkingDirectory'], str(self.repo))
+        self.assertNotIn('KeepAlive', plist)
         self.assertEqual(plist['StartCalendarInterval'], [{'Minute': n} for n in range(60)])
         self.assertEqual(plist['ProgramArguments'], [str(self.helper), '--run-outbox'])
         self.assertEqual(self.helper.read_bytes(), before)
         self.assertEqual(stat.S_IMODE((self.repo / 'out/outlook-outbox-launchd.log').stat().st_mode), 0o600)
         self.assertIn('outbox worker rendered; it is NOT loaded', result.stdout)
         self.assertFalse((self.home / 'Library/LaunchAgents').exists())
+
+    def test_installer_renders_the_listener_for_an_engine_enabled_outbox(self):
+        values = json.loads(self.config.read_text())
+        values['services'].append('outbox')
+        values.update(engine_mail=True, engine_outbox=True, engine_credentials=str(self.home / 'engine.env'))
+        self.config.write_text(json.dumps(values))
+
+        client = self.repo / 'websockets/sync/client.py'
+        client.parent.mkdir(parents=True)
+        client.touch()
+        result = self.install(check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rendered = self.repo / 'out/com.carr.outlook-outbox.plist'
+        plist = plistlib.loads(rendered.read_bytes())
+        self.assertEqual(plist['ProgramArguments'], [str(self.helper), '--listen-outbox'])
+        self.assertIs(plist['KeepAlive'], True)
+        self.assertNotIn('StartCalendarInterval', plist)
 
     def git(self, checkout, *args):
         return subprocess.run(['git', '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test',

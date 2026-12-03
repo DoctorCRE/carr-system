@@ -3,6 +3,7 @@
 import json
 import importlib.util
 from contextlib import redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from unittest.mock import patch, MagicMock
 import os
@@ -26,6 +27,19 @@ class SettingsTest(unittest.TestCase):
         self.home = Path(self.temp.name).resolve()
         self.repo = self.home / 'repo'
         self.path = write_settings(self.home, self.repo)
+
+    def test_settings_imports_from_the_repo_root_or_the_lib_directory(self):
+        source = """
+from importlib import import_module
+import sys
+sys.path.insert(0, sys.argv[1])
+import_module(sys.argv[2])
+"""
+        for path, name in ((ROOT, 'lib.outlook_settings'), (ROOT / 'lib', 'outlook_settings')):
+            with self.subTest(module=name):
+                result = subprocess.run([sys.executable, '-I', '-B', '-c', source, str(path), name],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_reads_account_profile_owner_and_credential_pointers_without_opening_credentials(self):
         settings = load_settings(self.home)
@@ -69,7 +83,7 @@ class SettingsTest(unittest.TestCase):
             rendered = plistlib.loads(settings.render_plist(ROOT / f'ops/launchd/com.carr.outlook-{service}.plist'))
             self.assertEqual(rendered['WorkingDirectory'], str(self.repo))
             self.assertEqual(rendered['EnvironmentVariables']['PATH'], settings.executable_path)
-            self.assertNotIn('/Users/booko', str(rendered))
+            self.assertNotIn('/Users/booko', str(rendered).replace(str(self.home), ''))
             self.assertNotIn('{{', str(rendered))
         self.assertFalse(settings.mcp_credentials.exists())
         self.assertFalse(settings.database_credentials.exists())
@@ -90,8 +104,14 @@ class SettingsTest(unittest.TestCase):
         settings.require_service('outbox')
         self.assertEqual(settings.partner_cc, 'partner@example.test')
         rendered = plistlib.loads(settings.render_plist(ROOT / 'ops/launchd/com.carr.outlook-outbox.plist'))
+        self.assertNotIn('KeepAlive', rendered)
         self.assertEqual(rendered['StartCalendarInterval'], [{'Minute': n} for n in range(60)])
         self.assertEqual(rendered['ProgramArguments'], [str(settings.copy_helper), '--run-outbox'])
+        live = replace(settings, engine_outbox=True)
+        live_plist = plistlib.loads(live.render_plist(ROOT / 'ops/launchd/com.carr.outlook-outbox.plist'))
+        self.assertIs(live_plist['KeepAlive'], True)
+        self.assertNotIn('StartCalendarInterval', live_plist)
+        self.assertEqual(live_plist['ProgramArguments'], [str(settings.copy_helper), '--listen-outbox'])
         self.assertEqual(rendered['WorkingDirectory'], str(self.repo))
         self.assertNotIn('{{', str(rendered))
 

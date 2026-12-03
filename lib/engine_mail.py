@@ -32,14 +32,18 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Callable, Optional, TypedDict
+from typing import TYPE_CHECKING, Callable, Optional, TypedDict
 import urllib.error
 from urllib.parse import quote
 import urllib.request
 import uuid
 
-from lib import email_links
-from lib.credential_file import read_env_file
+if TYPE_CHECKING or __package__:
+    from . import email_links
+    from .credential_file import read_env_file
+else:
+    import email_links
+    from credential_file import read_env_file
 
 FULL_TEXT_WAIT = timedelta(hours=2)
 KEEP = timedelta(days=30)
@@ -94,8 +98,7 @@ def verdict(reply: Reply) -> str:
     return 'caller' if reply.status in (401, 403) or reply.error in CALLER else 'settled'
 
 
-def connect(credentials: Path, user: str | None = None, *, job: str = JOB,
-            attachment_max_bytes: int = 0) -> Door:
+def job_connection(credentials: Path, job: str) -> tuple[str, dict[str, str]]:
     """The /jobs entrance behind the Studio's Access service token."""
     info = os.stat(credentials)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
@@ -111,12 +114,18 @@ def connect(credentials: Path, user: str | None = None, *, job: str = JOB,
         'Engine-Job': job,
         'User-Agent': json.loads(config.read_text())['userAgent'],
     }
+    return url.rstrip('/'), headers
+
+
+def connect(credentials: Path, user: str | None = None, *, job: str = JOB,
+            attachment_max_bytes: int = 0) -> Door:
+    url, headers = job_connection(credentials, job)
     if user is not None:
         headers['Engine-For-User'] = user
 
     def call(method: str, path: str, body: bytes | None) -> Reply:
         kind = 'application/octet-stream' if method == 'PUT' and path.startswith('/jobs/files/') else 'application/json'
-        request = urllib.request.Request(url.rstrip('/') + path, data=body, method=method,
+        request = urllib.request.Request(url + path, data=body, method=method,
                                          headers={**headers, 'Content-Type': kind})
         try:
             with urllib.request.urlopen(request, timeout=TIMEOUT) as response:

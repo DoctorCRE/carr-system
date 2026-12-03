@@ -279,14 +279,20 @@ static void copy_attachments(int profile, int work) {
 
 extern char **environ;
 
-/* launchd starts this granted binary directly, so macOS charges the
-   whole job's file access to it (a grant on a child process is ignored). Both
-   commands are fixed here; callers cannot supply a program or arguments. */
-static int run_job(int outbox) {
-    char *command[] = {"/bin/zsh", OUTLOOK_REPO "/bin/run-scheduled.sh", outbox ? "outlook-outbox" : "outlook-intake",
-                       outbox ? "outlook.outbox" : "outlook.intake", OUTLOOK_REPO "/.venv/bin/python",
-                       outbox ? "-m" : "-c", outbox ? "lib.outlook_outbox" :
-                       "from lib.outlook_intake import main; raise SystemExit(main())", NULL};
+enum outlook_job { INTAKE, OUTBOX, OUTBOX_LISTENER };
+
+/* launchd starts this granted binary directly so macOS attributes its child
+   processes' file access to it. Callers cannot supply a program or arguments. */
+static int run_job(enum outlook_job job) {
+    char *commands[][8] = {
+        [INTAKE] = {"/bin/zsh", OUTLOOK_REPO "/bin/run-scheduled.sh", "outlook-intake",
+                    "outlook.intake", OUTLOOK_REPO "/.venv/bin/python", "-c",
+                    "from lib.outlook_intake import main; raise SystemExit(main())", NULL},
+        [OUTBOX] = {"/bin/zsh", OUTLOOK_REPO "/bin/run-scheduled.sh", "outlook-outbox",
+                    "outlook.outbox", OUTLOOK_REPO "/.venv/bin/python", "-m", "lib.outlook_outbox", NULL},
+        [OUTBOX_LISTENER] = {OUTLOOK_REPO "/.venv/bin/python", "-m", "lib.outlook_outbox_live", NULL},
+    };
+    char **command = commands[job];
     pid_t child;
     errno = posix_spawn(&child, command[0], NULL, NULL, command, environ);
     if (errno) fail();
@@ -301,8 +307,9 @@ int main(int argc, char **argv) {
         printf("%s\n%s\n%s\n", OUTLOOK_PROFILE, OUTLOOK_WORK_ROOT, OUTLOOK_REPO);
         return 0;
     }
-    if (argc == 2 && strcmp(argv[1], "--run-intake") == 0) return run_job(0);
-    if (argc == 2 && strcmp(argv[1], "--run-outbox") == 0) return run_job(1);
+    if (argc == 2 && strcmp(argv[1], "--run-intake") == 0) return run_job(INTAKE);
+    if (argc == 2 && strcmp(argv[1], "--run-outbox") == 0) return run_job(OUTBOX);
+    if (argc == 2 && strcmp(argv[1], "--listen-outbox") == 0) return run_job(OUTBOX_LISTENER);
     int attachments = argc == 2 && strcmp(argv[1], "--attachments") == 0;
     require(argc == 1 || attachments);
     umask(0077);

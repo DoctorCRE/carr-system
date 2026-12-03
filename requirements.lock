@@ -4,7 +4,7 @@
 # human-facing declaration with its environment markers; this is its
 # resolved output. Regenerate after changing requirements.txt:
 #     ops/ci-dep-check.py --write-lock
-# requirements.txt sha256: 5c632ab1c618192ecc4ed1921427b2afbe85fe3259829471538c1ed7f10da9ef
+# requirements.txt sha256: 4b4741c14478f4d7364b6fbf445c896bcbc9e998739b96d1b61231774d972908
 
 PyJWT==2.15.1
 PyYAML==6.0.3
@@ -44,3 +44,4 @@ truststore==0.10.5
 typesafe-sdk==0.7.5
 typing-inspection==0.4.4
 typing_extensions==4.16.0
+websockets==16.0
