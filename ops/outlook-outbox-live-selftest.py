@@ -225,11 +225,13 @@ class ListenerTests(unittest.TestCase):
             self.assertNotIn('Engine-For-User', headers)
 
     def test_reconnect_reads_rotated_credentials_after_an_invalid_replacement(self):
+        from websockets.uri import parse_uri
+
         with tempfile.TemporaryDirectory() as directory:
             credentials = Path(directory) / 'engine.env'
 
-            def token(client):
-                credentials.write_text('ENGINE_URL=https://engine.example.test/\n'
+            def token(client, url='https://engine.example.test/'):
+                credentials.write_text(f'ENGINE_URL={url}\n'
                                        f'ENGINE_ACCESS_CLIENT_ID={client}\n'
                                        'ENGINE_ACCESS_CLIENT_SECRET=fixture-value\n')
                 credentials.chmod(0o600)
@@ -239,8 +241,12 @@ class ListenerTests(unittest.TestCase):
             clock = FakeClock()
             attempts = []
 
-            @contextmanager
             def upgrade(uri, *, additional_headers, **options):
+                parse_uri(uri)
+                return session(uri, additional_headers)
+
+            @contextmanager
+            def session(uri, additional_headers):
                 attempts.append((uri, additional_headers['CF-Access-Client-Id']))
                 if len(attempts) == 1:
                     yield FakeSocket(clock, [head('hello', 42), OSError()])
@@ -251,6 +257,8 @@ class ListenerTests(unittest.TestCase):
                 clock.pause(delay)
                 if len(clock.delays) == 1:
                     credentials.write_text('incomplete credentials\n')
+                elif len(clock.delays) == 2:
+                    token('second', 'https://engine.example.test:bad-port/')
                 else:
                     token('second')
 
@@ -261,7 +269,7 @@ class ListenerTests(unittest.TestCase):
                 ('wss://engine.example.test/jobs/live', 'first'),
                 ('wss://engine.example.test/jobs/live?after=first%3A42', 'second'),
             ])
-            self.assertEqual(clock.delays, [1, 2])
+            self.assertEqual(clock.delays, [1, 2, 4])
 
 
 class PlistTests(unittest.TestCase):

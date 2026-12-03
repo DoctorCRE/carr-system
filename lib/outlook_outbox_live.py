@@ -40,13 +40,13 @@ def engine_socket(credentials: Path) -> SocketDoor:
             base = urlsplit(url)
             if not base.hostname or base.username or base.password or base.query or base.fragment:
                 raise ValueError('invalid_engine_url')
+            # Keep the access token on the configured TLS endpoint.
+            live_url = base._replace(scheme='wss', path=base.path + '/jobs/live').geturl()
+            uri = live_url + ('?' + urlencode({'after': after}) if after else '')
+            return connect(uri, additional_headers=headers, proxy=None, ping_interval=None,
+                           close_timeout=1, max_size=8192)
         except ValueError as exc:
             raise ConnectionError('invalid_engine_credentials') from exc
-        # Keep the access token on the configured TLS endpoint.
-        live_url = base._replace(scheme='wss', path=base.path + '/jobs/live').geturl()
-        uri = live_url + ('?' + urlencode({'after': after}) if after else '')
-        return connect(uri, additional_headers=headers, proxy=None, ping_interval=None,
-                       close_timeout=1, max_size=8192)
 
     return open_socket
 
