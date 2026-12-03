@@ -19,6 +19,8 @@ from lib.outlook_settings import load_settings
 
 RELEASE_URL = 'https://api.doctorcre.com/release'
 LABEL = 'com.carr.studio-runtime-auto-refresh'
+ALERT_KEY = f'job_failed:{LABEL}:exit_1'
+FINDINGS = Path('out/watchdog/findings.jsonl')
 SHA = re.compile(r'[0-9a-f]{40}')
 
 
@@ -68,6 +70,7 @@ def tick(root, host, *, now=None):
             if isinstance(worker, dict):
                 row['worker_receipt'] = worker
             if status in {'current', 'refreshed'}:
+                host.clear_alert(now)
                 row['installed_sha'] = sha
             if status == 'refreshed':
                 row['installation_started_at'] = installation_started_at
@@ -193,20 +196,26 @@ class Host:
                     '--sha', sha, '--source', source, '--released', '--apply', timeout=None)
 
     def alert(self, sha, now):
-        key = f'job_failed:{LABEL}:exit_1'
-        previous = read_latest(self.source / 'out/watchdog/findings.jsonl').get(key, {})
-        if previous and previous.get('release_sha') == sha and not previous.get('cleared_at'):
+        ledger = self.source / FINDINGS
+        previous = read_latest(ledger).get(ALERT_KEY, {})
+        if 'release_sha' in previous and previous['release_sha'] == sha and not previous.get('cleared_at'):
             return
         target = f'for {sha}' if sha else 'discovery'
-        finding = {'key': key, 'kind': 'job_failed', 'subject': LABEL, 'exit_code': 1,
+        finding = {'key': ALERT_KEY, 'kind': 'job_failed', 'subject': LABEL, 'exit_code': 1,
                    'release_sha': sha,
                    'reason': (f'Runtime refresh {target} breaker open; two failures; '
                               + ('bounded discovery probes continue.' if sha is None else 'install retries stopped.')),
                    'first_seen': stamp(now), 'cleared_at': None}
-        append(self.source / 'out/watchdog/findings.jsonl', finding)
+        append(ledger, finding)
         inbox = self.source / 'out/watchdog/orchestrator-inbox.jsonl'
         with locked(inbox.with_suffix('.lock')):
-            append(inbox, {'key': key, 'owner': 'orchestrator', 'delivered_at': stamp(now), 'finding': finding})
+            append(inbox, {'key': ALERT_KEY, 'owner': 'orchestrator', 'delivered_at': stamp(now), 'finding': finding})
+
+    def clear_alert(self, now):
+        ledger = self.source / FINDINGS
+        previous = read_latest(ledger).get(ALERT_KEY, {})
+        if 'release_sha' in previous and not previous.get('cleared_at'):
+            append(ledger, {**previous, 'cleared_at': stamp(now)})
 
 
 def main():

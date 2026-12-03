@@ -11,7 +11,8 @@ every 30 minutes through 19:00, every calendar day. The watchdog derives the
 last slot from that template and adds `scan_grace_seconds` from its existing
 configuration. The current deadline is 19:05 in the mailbox timezone. The
 finding becomes eligible strictly after that deadline, on the next watchdog
-scan. Before the deadline, yesterday is the latest day owed a verdict.
+scan, which runs every 30 minutes. Before the deadline, yesterday is the latest
+day owed a verdict.
 Weekends are included. This rule differs from the existing no-email-in alarm,
 which still uses business days. Mailbox wall time preserves the deadline across
 both DST transitions.
@@ -55,8 +56,12 @@ no success receipt. Each scan reads one state file and one outcome response;
 ten times the scan frequency means ten times those reads, with the existing
 serialized scan lock and remote outcome timeout as likely first limits. This is
 an estimate, not a measured capacity. There is no cache to invalidate or evict,
-no fan-out, queue, or N+1 query, and no new load distribution or scaling path. Outcome-read, coverage-failed, job-exit, and disk alarms
-remain independent.
+no fan-out, queue, or N+1 query, and no new load distribution or scaling path.
+Outcome-read, coverage-failed, and disk alarms remain independent.
+
+The scheduled wrapper publishes a finding to the same local inbox at nonzero
+exit, before handing off the run record to the ops spool. The next successful
+exit for that service and run key clears the finding.
 
 The [statechart and named transition tests](../statecharts/outlook-verdict-watchdog.md)
 define the verdict lifecycle.

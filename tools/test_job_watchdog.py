@@ -17,9 +17,11 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "lib"))
 sys.path.insert(0, str(ROOT / "ops"))
 import job_watchdog as watchdog
+from lib.studio_runtime_auto_refresh import Host, LABEL, tick
 
 
 class WatchdogTests(unittest.TestCase):
@@ -352,63 +354,69 @@ class WatchdogTests(unittest.TestCase):
             facts = watchdog.collect(self.root, self.config)
         keys = {f['key'] for f in watchdog.detect(facts)}
         self.assertIn('job_degraded:outlook:outcome_read_failed', keys)
-        self.assertIn('job_failed:com.carr.fixture:exit_1', keys)
+        self.assertFalse(any(key.startswith('job_failed:') for key in keys))
         with patch.object(watchdog, 'collect', return_value=facts):
             self.assertEqual(watchdog.scan(self.root, self.config), 0)
         self.assertIn('outcome read failed', watchdog.digest(self.root, self.config))
 
-    def test_only_failed_scheduled_jobs_and_low_disk_are_collected(self):
+    def test_scan_reports_low_disk_without_polling_job_exit_failures(self):
         response = subprocess.CompletedProcess([], 0,
             "PID\tStatus\tLabel\n-\t7\tcom.carr.fixture\n-\t1\tcom.apple.other\n", "")
         with patch.object(watchdog, "SOURCE", self.source), \
              patch.object(watchdog.subprocess, "run", return_value=response) as calls, \
              patch.object(watchdog.shutil, "disk_usage", return_value=(100, 91, 9)):
             found = watchdog.detect(watchdog.collect(self.root, self.config))
-        self.assertEqual({f["kind"] for f in found}, {"job_failed", "disk_low"})
-        failure = next(f for f in found if f["kind"] == "job_failed")
-        self.assertEqual(failure["subject"], "com.carr.fixture")
-        self.assertEqual(failure["exit_code"], 7)
-        self.assertEqual(failure["log_line"], "last failure")
+        self.assertEqual({f["kind"] for f in found}, {"disk_low"})
         self.assertEqual([call.args[0] for call in calls.call_args_list], [["launchctl", "list"]])
 
-    def test_missing_job_cannot_clear_its_previous_failed_run(self):
-        failed = {"jobs": [{"label": "com.carr.fixture", "exit_code": 7, "log_line": "failed"}], "disk_free_percent": 50}
-        absent = {"jobs": [], "disk_free_percent": 50}
-        with patch.object(watchdog, "SOURCE", self.source), \
-             patch.object(watchdog, "collect", side_effect=[failed, absent]):
+    def test_scan_leaves_exit_reported_failures_open(self):
+        watchdog.report_scheduled_exit(self.root, self.config, "fixture", "launchd.run", 7)
+        with patch.object(watchdog, "collect", return_value={"jobs": [], "disk_free_percent": 50}):
             self.assertEqual(watchdog.scan(self.root, self.config), 0)
-            self.assertEqual(watchdog.scan(self.root, self.config), 0)
-        self.assertIn("com.carr.fixture exit 7", watchdog.digest(self.root, self.config))
+        self.assertIn("fixture/launchd.run exit 7", watchdog.digest(self.root, self.config))
 
-    def test_deleted_job_definition_clears_its_failure(self):
-        failed = {"jobs": [{"label": "com.carr.fixture", "exit_code": 2, "log_line": "script removed"}], "disk_free_percent": 50}
-        absent = {"jobs": [], "disk_free_percent": 50}
-        with patch.object(watchdog, "SOURCE", self.source), \
-             patch.object(watchdog, "collect", side_effect=[failed, absent]):
-            watchdog.scan(self.root, self.config)
-            (self.plists / "com.carr.fixture.plist").unlink()
-            watchdog.scan(self.root, self.config)
-        self.assertEqual(watchdog.digest(self.root, self.config), "")
+    def test_scan_preserves_open_runtime_refresh_breaker(self):
+        host = object.__new__(Host)
+        host.source = self.root
+        release = "a" * 40
+        host.alert(release, 1000)
+        watchdog.report_scheduled_exit(self.root, self.config, "studio-runtime-auto-refresh", "launchd.run", 1, 1001)
+        facts = {"jobs": [{"label": LABEL}], "disk_free_percent": 50}
+        with patch.object(watchdog, "collect", return_value=facts):
+            self.assertEqual(watchdog.scan(self.root, self.config), 0)
+        inbox = self.root / self.config["paths"]["orchestrator_inbox"]
+        findings = [json.loads(line)["finding"] for line in inbox.read_text().splitlines()]
+        self.assertTrue(any(row.get("release_sha") == release and "install retries stopped" in row["reason"]
+                            for row in findings))
 
-    def test_repeated_failure_updates_one_cause_and_success_clears_it(self):
-        def facts(code, line):
-            return {"jobs": [{"label": "com.carr.fixture", "exit_code": code, "log_line": line}], "disk_free_percent": 50}
-        with patch.object(watchdog, "collect", side_effect=[facts(7, "first"), facts(7, "second"), facts(0, "ok")]):
+    def test_verified_runtime_clears_breaker_finding(self):
+        host = object.__new__(Host)
+        host.source = self.root
+        release = "a" * 40
+        host.alert(release, 1000)
+        with patch.multiple(host, create=True, recover=lambda: None, release=lambda: release,
+                            installed=lambda: release, verify_current=lambda sha: None):
+            self.assertEqual(tick(self.root / "refresh", host, now=1600), "current")
+        ledger = self.root / self.config["paths"]["findings"]
+        self.assertTrue(next(iter(watchdog.read_latest(ledger).values()))["cleared_at"])
+        with patch.object(watchdog, "collect", return_value={"jobs": [], "disk_free_percent": 50}):
             self.assertEqual(watchdog.scan(self.root, self.config), 0)
-            self.assertEqual(watchdog.scan(self.root, self.config), 0)
-            context = watchdog.digest(self.root, self.config)
-            self.assertIn("1 open finding", context)
-            self.assertIn("second", context)
+        inbox = self.root / self.config["paths"]["orchestrator_inbox"]
+        self.assertEqual(inbox.read_text(), "")
+
+    def test_scan_retires_legacy_polled_failures_and_keeps_their_history(self):
+        path = self.root / self.config["paths"]["findings"]
+        key = "job_failed:com.carr.fixture:exit_2"
+        watchdog.append(path, {"key": key, "kind": "job_failed", "subject": "com.carr.fixture",
+                               "exit_code": 2, "reason": "old polled failure", "cleared_at": None})
+        with patch.object(watchdog, "collect", return_value={"jobs": [], "disk_free_percent": 50}):
             self.assertEqual(watchdog.scan(self.root, self.config), 0)
         self.assertEqual(watchdog.digest(self.root, self.config), "")
-        rows = watchdog.read_latest(self.root / self.config["paths"]["findings"])
-        self.assertEqual(len(rows), 1)
-        self.assertIsNotNone(next(iter(rows.values()))["cleared_at"])
+        self.assertIsNotNone(watchdog.read_latest(path)[key]["cleared_at"])
 
     def test_failed_collection_keeps_findings_without_collection_error_finding(self):
-        failed = {"jobs": [{"label": "com.carr.fixture", "exit_code": 7, "log_line": "failed"}], "disk_free_percent": 50}
-        with patch.object(watchdog, "collect", side_effect=[failed, OSError("launchctl unavailable")]):
-            self.assertEqual(watchdog.scan(self.root, self.config), 0)
+        watchdog.report_scheduled_exit(self.root, self.config, "fixture", "launchd.run", 7)
+        with patch.object(watchdog, "collect", side_effect=OSError("launchctl unavailable")):
             self.assertEqual(watchdog.scan(self.root, self.config), 1)
         self.assertIn("1 open finding", watchdog.digest(self.root, self.config))
         rows = watchdog.read_latest(self.root / self.config["paths"]["findings"])
@@ -492,16 +500,6 @@ class WatchdogTests(unittest.TestCase):
              patch.object(watchdog.subprocess, "run", return_value=reply), \
              patch.object(watchdog.shutil, "disk_usage", return_value=(100, 50, 50)):
             self.assertEqual(watchdog.collect(self.root, self.config)["jobs"], [])
-
-    def test_next_completed_run_replaces_the_previous_exit_cause(self):
-        observations = [{"jobs": [{"label": "com.carr.fixture", "exit_code": code, "log_line": "failed"}], "disk_free_percent": 50} for code in (7, 8)]
-        with patch.object(watchdog, "collect", side_effect=observations):
-            watchdog.scan(self.root, self.config)
-            watchdog.scan(self.root, self.config)
-        context = watchdog.digest(self.root, self.config)
-        self.assertIn("1 open finding", context)
-        self.assertIn("exit 8", context)
-        self.assertNotIn("exit 7", context)
 
     def test_retired_findings_leave_the_prompt_and_history_survives(self):
         path = self.root / self.config["paths"]["findings"]

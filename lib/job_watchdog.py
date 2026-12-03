@@ -1,4 +1,4 @@
-"""Report failed local scheduled jobs and disk free below ten percent."""
+"""Report scheduled exits and scan for missed work and low disk."""
 from __future__ import annotations
 
 import hashlib
@@ -25,6 +25,7 @@ SOURCE = Path(__file__).resolve().parents[1]
 OUTLOOK_CALENDAR = SOURCE / "ops/launchd/com.carr.outlook-intake.plist"
 MISSING_VERDICT = "job_degraded:outlook:coverage_verdict_missing"
 KINDS = {"job_failed", "job_degraded", "disk_low"}
+SCHEDULED_EXIT = "scheduled-exit"
 RECEIPT = re.compile(r"^([a-z][a-z-]*-receipt) (\{.*\})$")
 SOCIAL_BATCH_REPORT_KEY = "job_failed:social-batch-weekly:batch-output"
 SOCIAL_BATCH_FAILURES = {"no_output", "zero_drafts", "zero_duration"}
@@ -38,20 +39,19 @@ def load_config(path):
 
 
 def collect(root, config):
-    statuses = {}
+    loaded = set()
     for line in command(["launchctl", "list"], config).splitlines()[1:]:
-        _, status, label = line.split(maxsplit=2)
-        statuses[label] = int(status)
+        _, _, label = line.split(maxsplit=2)
+        loaded.add(label)
     jobs = []
     for path in sorted((SOURCE / "ops/launchd").glob("*.plist")):
         definition = plistlib.loads(path.read_bytes())
         if not any(k in definition for k in ("StartCalendarInterval", "StartInterval")):
             continue
         label = definition["Label"]
-        if label not in statuses:
+        if label not in loaded:
             continue
-        code = statuses[label]
-        log_line, degraded = "", None
+        degraded = None
         for key in ("StandardErrorPath", "StandardOutPath"):
             configured = definition.get(key)
             if not configured:
@@ -62,13 +62,12 @@ def collect(root, config):
             except OSError:
                 continue
             if lines:
-                log_line = lines[-1] if code else ""
                 degraded = degraded_receipt(lines)
                 break
-        jobs.append({"label": label, "exit_code": code, "log_line": log_line, "degraded": degraded})
+        jobs.append({"label": label, "degraded": degraded})
     total, _, free = shutil.disk_usage(root)
     facts = {"jobs": jobs, "disk_free_percent": free / total * 100}
-    if "com.carr.outlook-intake" in statuses:
+    if "com.carr.outlook-intake" in loaded:
         # A failed outcome read is its own finding; it must not silence every other alarm.
         try:
             facts["outlook"] = collect_outlook(config)
@@ -227,11 +226,6 @@ def detect(facts, now=None):
             label = job["label"]
             found.append({"key": f"job_degraded:{label}", "kind": "job_degraded", "subject": label,
                           "reason": f"{label} degraded {job['degraded']}"})
-        if job["exit_code"]:
-            label, code = job["label"], job["exit_code"]
-            found.append({"key": f"job_failed:{label}:exit_{code}", "kind": "job_failed",
-                          "subject": label, "exit_code": code, "log_line": job["log_line"],
-                          "reason": f"{label} exit {code}: {job['log_line'] or '(log unavailable)'}"})
     free = facts["disk_free_percent"]
     if free < 10:
         found.append({"key": "disk_low:local", "kind": "disk_low", "subject": "local disk",
@@ -251,15 +245,13 @@ def reconcile(root, config, found, observed_jobs, now=None, outlook=None):
         if prior.get("cleared_at") or any(prior.get(k) != v for k, v in finding.items()):
             append(path, {**finding, "first_seen": stamp(now) if prior.get("cleared_at") else prior.get("first_seen", stamp(now)),
                           "cleared_at": None})
-    # An unloaded job keeps its last failure; a job whose definition is gone is retired.
-    declared = {plistlib.loads(p.read_bytes()).get("Label") for p in (SOURCE / "ops/launchd").glob("*.plist")}
     for key, prior in previous.items():
-        if prior.get("source") == "social-batch-report":
+        if prior.get("source") in {"social-batch-report", SCHEDULED_EXIT}:
+            continue
+        # Runtime refresh clears its breaker when it verifies recovery.
+        if prior.get("subject") == "com.carr.studio-runtime-auto-refresh" and "release_sha" in prior:
             continue
         if prior.get("source") == "outlook-outcomes" and prior["subject"] not in observed_jobs:
-            continue
-        if (prior.get("kind") == "job_failed" and "exit_code" in prior
-                and prior["subject"] not in observed_jobs and prior["subject"] in declared):
             continue
         if key == MISSING_VERDICT and key not in current:
             try:
@@ -271,6 +263,29 @@ def reconcile(root, config, found, observed_jobs, now=None, outlook=None):
                 continue
         if key not in current and not prior.get("cleared_at"):
             append(path, {**prior, "cleared_at": stamp(now)})
+
+
+def report_scheduled_exit(root: Path, config, service: str, run_key: str, exit_code: int,
+                          now: float | None = None) -> None:
+    path = path_at(root, config["paths"]["findings"])
+    key = f"job_failed:scheduled:{service}:{run_key}"
+    # Keep exit reports independent of the scan lock, which covers the Outlook request.
+    with locked(path.with_suffix(".scheduled-exit.lock")):
+        previous = read_latest(path).get(key, {})
+        if not exit_code and not previous:
+            return
+        now = time.time() if now is None else now
+        if exit_code:
+            first_seen = stamp(now) if previous.get("cleared_at") else previous.get("first_seen", stamp(now))
+            finding = {"key": key, "kind": "job_failed", "source": SCHEDULED_EXIT,
+                       "subject": service, "run_key": run_key, "exit_code": exit_code,
+                       "reason": f"{service}/{run_key} exit {exit_code}",
+                       "first_seen": first_seen, "cleared_at": None}
+            if finding != previous:
+                append(path, finding)
+        elif not previous.get("cleared_at"):
+            append(path, {**previous, "cleared_at": stamp(now)})
+        deliver_findings(root, config, now)
 
 
 def report_social_batch(root, config, *, week_start, queue_count=None,
