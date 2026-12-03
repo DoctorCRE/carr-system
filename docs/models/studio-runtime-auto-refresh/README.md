@@ -151,6 +151,8 @@ collector obligation. A local diagnostic report cannot satisfy that obligation.
 
 `lib/worker_release_receipt.py` owns parsing and trust checks. The existing
 reconciler still owns recovery, cooldowns and durable attempt reservations.
+Runtime refresh clears its watchdog breaker finding after it verifies the installed
+runtime. The watchdog scan keeps an open breaker finding and its release SHA.
 Every verified `current` or `refreshed` diagnostic row now includes installed
 SHA and the Worker receipt with its run, attempt and artifact ID. A refreshed row also records the actual local install start
 and completion times. A failed

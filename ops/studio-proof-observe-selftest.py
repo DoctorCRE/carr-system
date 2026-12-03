@@ -54,6 +54,7 @@ class StudioObservationTest(unittest.TestCase):
                 target = root / name
                 target.parent.mkdir(exist_ok=True)
                 shutil.copy2(ROOT / name, target)
+            (root / "tools/job-watchdog.py").symlink_to(ROOT / "tools/job-watchdog.py")
             (root / '.venv/bin').mkdir(parents=True)
             (root / '.venv/bin/python').symlink_to(sys.executable)
             child = root / 'receipt.py'
@@ -61,9 +62,11 @@ class StudioObservationTest(unittest.TestCase):
             spool = root / 'out/spool.sqlite3'
             result = subprocess.run(['/bin/zsh', str(root / 'bin/run-scheduled.sh'),
                 'outlook-intake', 'synthetic.identity', sys.executable, str(child)],
-                cwd=root, env={**fixture_env(), 'HOME': str(root), 'CARR_RUN_SPOOL_DB': str(spool)},
+                cwd=root, env={**fixture_env(), 'HOME': str(root), 'CARR_RUN_SPOOL_DB': str(spool),
+                               'CARR_JOB_ROOT': str(root)},
                 capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stderr, "")
             with closing(sqlite3.connect(spool)) as connection:
                 rows = connection.execute('select state, argv from spool').fetchall()
             self.assertEqual(len(rows), 1)

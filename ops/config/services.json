@@ -212,7 +212,7 @@
           "environment": "production",
           "deploy_mechanism": "ops/launchd/com.carr.checkout-pull.plist",
           "runs_on": "every",
-          "notes": "Runs outside bin/run-scheduled.sh, so it writes no run rows and declares no cadence. Failures appear in out/checkout-pull.log and are reported by job-watchdog and scheduled-jobs-check; scheduled-jobs-check also reports behind_main."
+          "notes": "Runs outside bin/run-scheduled.sh, so it writes no run rows and declares no cadence. Failures appear in out/checkout-pull.log and are reported by scheduled-jobs-check, which also reports behind_main."
         }
       ]
     },
@@ -710,7 +710,7 @@
     {
       "key": "job-watchdog",
       "name": "Job watchdog",
-      "purpose": "Report local scheduled jobs whose last exit failed, with one log line, and disk free below 10%.",
+      "purpose": "Report missed Outlook work, degraded Outlook receipts, and disk free below 10%.",
       "family": "Local Mac edge",
       "criticality": "medium",
       "owner_actor": "joe",
@@ -721,7 +721,7 @@
           "environment": "production",
           "deploy_mechanism": "ops/launchd/com.carr.job-watchdog.plist",
           "runs_on": "primary",
-          "expected_cadence_seconds": 120,
+          "expected_cadence_seconds": 1800,
           "cadence_grace_seconds": 300,
           "notes": "Primary-only schedule. Cadence is a checked projection of ops/config/job-watchdog.json. Read-only checks with local findings and scan ledger. The prompt digest is limited to five lines."
         }

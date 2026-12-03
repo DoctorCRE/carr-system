@@ -86,11 +86,12 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { Validator } from "@cfworker/json-schema";
 import { OAuthProvider, getOAuthApi } from "@cloudflare/workers-oauth-provider";
 import { neon, Pool } from "./postgres.ts";
-import { admitDocSkillPush } from "./web-push-doc-skill.ts";
-import { scheduledPushOutbox } from "./web-push-outbox.ts";
+import { deliverDocSkillPush } from "./web-push-doc-skill.ts";
+import { wakePushOutbox } from "./web-push-outbox.ts";
 import { scheduledSubjectWatches } from "./subject-watch-scheduler.ts";
 import { mcpApiHandler, dispatch, callTool } from "./mcp.js";
 import { handleAuthorize, handleCallback, handleConsent } from "./google-oidc.js";
+export { WebPushOutbox } from "./web-push-outbox.ts";
 export { PhoneAudioHandoff } from './phone-audio-handoff.ts';
 export { OAuthConsentState } from "./oauth-consent-state.ts";
 export { VerbRequestBudget } from "./verb-request-budget.js";
@@ -801,7 +802,7 @@ export class DocSkillPush extends WorkerEntrypoint {
     const client = {
       query: async (text, values) => ({ rows: await neon(this.env.DATABASE_URL_WRITER).query(text, values) }),
     };
-    return admitDocSkillPush(client, event);
+    return deliverDocSkillPush(client, event, this.env, this.ctx);
   }
 }
 
@@ -813,8 +814,10 @@ export class DocSkillPush extends WorkerEntrypoint {
 // throws are covered the same single-wrap way.
 export default {
   scheduled(controller, env, context) {
-    if (new Date(controller.scheduledTime).getUTCMinutes() % 5 === 0) scheduledSubjectWatches(controller, env, context);
-    context.waitUntil(scheduledPushOutbox(env));
+    if (new Date(controller.scheduledTime).getUTCMinutes() % 5 === 0) {
+      scheduledSubjectWatches(controller, env, context);
+      wakePushOutbox(env, context, "reconcile");
+    }
   },
   fetch: wrapWithCorrelation(withFailureRecording(routeRequest)),
 };
