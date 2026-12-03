@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "thresholds": {
-    "scan_seconds": 120,
+    "scan_seconds": 1800,
     "scan_grace_seconds": 300,
     "command_timeout_seconds": 30,
     "log_tail_bytes": 16384,

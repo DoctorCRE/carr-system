@@ -64,66 +64,57 @@ class HookTests(unittest.TestCase):
         config = watchdog.load_config(ROOT / "ops/config/job-watchdog.json")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            facts = {"jobs": [{"label": "fixture", "exit_code": 7, "log_line": "first error"}],
-                     "disk_free_percent": 50}
-            inbox = root / "out/watchdog/orchestrator-inbox.jsonl"
-            def scan(now):
-                with patch.object(watchdog, "collect", return_value=facts), patch.object(watchdog.time, "time", return_value=now):
-                    self.assertEqual(watchdog.scan(root, config), 0)
-                return [json.loads(line) for line in inbox.read_text().splitlines()] if inbox.exists() else []
-            first = scan(1000)
+            inbox = root / config["paths"]["orchestrator_inbox"]
+
+            def report(code, now):
+                watchdog.report_scheduled_exit(root, config, "fixture", "launchd.run", code, now)
+                return [json.loads(line) for line in inbox.read_text().splitlines()]
+
+            first = report(7, 1000)
             self.assertEqual(len(first), 1)
             self.assertEqual(first[0]["owner"], "orchestrator")
-            self.assertIn("first error", first[0]["finding"]["reason"])
-            self.assertEqual(scan(1001), first)
-            facts["jobs"][0]["log_line"] = "changed error"
-            changed = scan(1002)
+            self.assertIn("exit 7", first[0]["finding"]["reason"])
+            self.assertEqual(report(7, 1001), first)
+            changed = report(8, 1002)
             self.assertEqual(len(changed), 1)
-            self.assertIn("changed error", changed[-1]["finding"]["reason"])
+            self.assertIn("exit 8", changed[0]["finding"]["reason"])
             age = 86400
-            self.assertEqual(scan(1002 + age - 1), changed)
-            self.assertNotEqual(scan(1002 + age), changed)
-            facts["jobs"][0]["exit_code"] = 0
-            self.assertEqual(scan(1003 + age), [])
-            facts["jobs"][0]["exit_code"] = 7
-            self.assertEqual(len(scan(1004 + age)), 1)
+            self.assertEqual(report(8, 1002 + age - 1), changed)
+            self.assertNotEqual(report(8, 1002 + age), changed)
+            self.assertEqual(report(0, 1003 + age), [])
+            self.assertEqual(len(report(8, 1004 + age)), 1)
 
     def test_interrupted_inbox_write_recovers_and_delivers(self):
         config = watchdog.load_config(ROOT / "ops/config/job-watchdog.json")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            facts = {"jobs": [{"label": "fixture", "exit_code": 7, "log_line": "error"}], "disk_free_percent": 50}
             inbox = root / config["paths"]["orchestrator_inbox"]
-            with patch.object(watchdog, "collect", return_value=facts), patch.object(watchdog.time, "time", return_value=1000):
-                self.assertEqual(watchdog.scan(root, config), 0)
-                complete = inbox.read_text()
-                facts["jobs"][0]["log_line"] = "new error"
-                with patch.object(watchdog.os, "replace", side_effect=OSError("interrupted")):
-                    with self.assertRaises(OSError):
-                        watchdog.scan(root, config)
-                self.assertEqual(inbox.read_text(), complete)
-                with inbox.open("a") as handle:
-                    handle.write('{"key":"partial"')
-                facts["jobs"][0]["log_line"] = "new error"
-                self.assertEqual(watchdog.scan(root, config), 0)
-            rows = [json.loads(line) for line in inbox.read_text().splitlines()]
-            self.assertIn("new error", rows[-1]["finding"]["reason"])
-            self.assertTrue(complete)
+            watchdog.report_scheduled_exit(root, config, "fixture", "launchd.run", 7, 1000)
+            complete = inbox.read_text()
+            with patch.object(watchdog.os, "replace", side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    watchdog.report_scheduled_exit(root, config, "fixture", "launchd.run", 8, 1001)
+            self.assertEqual(inbox.read_text(), complete)
+            with inbox.open("a") as handle:
+                handle.write('{"key":"partial"')
+            watchdog.report_scheduled_exit(root, config, "fixture", "launchd.run", 8, 1002)
+            finding, = (json.loads(line)["finding"] for line in inbox.read_text().splitlines())
+            self.assertIn("exit 8", finding["reason"])
 
     def test_inbox_compacts_reminders_and_keeps_all_pending_findings(self):
         config = watchdog.load_config(ROOT / "ops/config/job-watchdog.json")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            facts = {"jobs": [{"label": label, "exit_code": 7, "log_line": "error"} for label in ("one", "two")], "disk_free_percent": 50}
             inbox = root / config["paths"]["orchestrator_inbox"]
+            watchdog.report_scheduled_exit(root, config, "fixture", "one", 7, 1000)
             for day in range(30):
-                facts["jobs"][0]["log_line"] = f"error {day}"
-                with patch.object(watchdog, "collect", return_value=facts), patch.object(watchdog.time, "time", return_value=1000 + day * 86400):
-                    self.assertEqual(watchdog.scan(root, config), 0)
+                watchdog.report_scheduled_exit(root, config, "fixture", "two", 8, 1000 + day * 86400)
             rows = [json.loads(line) for line in inbox.read_text().splitlines()]
+            self.assertEqual({row["finding"]["run_key"] for row in rows}, {"one", "two"})
             self.assertEqual(len(rows), 2)
-            self.assertEqual({row["finding"]["subject"] for row in rows}, {"one", "two"})
-            self.assertIn("error 29", next(row for row in rows if row["finding"]["subject"] == "one")["finding"]["reason"])
+            watchdog.report_scheduled_exit(root, config, "fixture", "two", 0, 1000 + 30 * 86400)
+            pending, = (json.loads(line)["finding"] for line in inbox.read_text().splitlines())
+            self.assertEqual(pending["run_key"], "one")
 
     def test_partner_prompt_has_no_watchdog_hook(self):
         hooks = json.loads((ROOT / "ops/config/hooks.json").read_text())
@@ -258,9 +249,8 @@ class HookTests(unittest.TestCase):
                                 cwd=ROOT, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("StartInterval", plist)
-        # Two-minute cadence covers the entire hour exactly once.
         self.assertEqual(plist["StartCalendarInterval"],
-                         [{"Minute": minute} for minute in range(0, 60, 2)])
+                         [{"Minute": 0}, {"Minute": 30}])
         self.assertEqual(plist["ProgramArguments"][-1], "scan")
         self.assertIn("{{REPO}}/bin/run-scheduled.sh", plist["ProgramArguments"])
         services = json.loads((ROOT / "ops/config/services.json").read_text())

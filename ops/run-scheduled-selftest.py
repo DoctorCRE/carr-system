@@ -19,15 +19,18 @@ class ScheduledRunTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        for name in ("bin/run-scheduled.sh", "tools/ops-spool.py"):
+        for name in ("bin/run-scheduled.sh", "tools/ops-spool.py", "tools/job-watchdog.py",
+                     "ops/config/job-watchdog.json", "lib/job_watchdog.py", "lib/local_jobs.py",
+                     "lib/email_outcomes.py", "lib/outlook_settings.py", "lib/launchd_hold.py"):
             target = self.root / name
-            target.parent.mkdir(exist_ok=True)
+            target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, target)
         (self.root / ".venv/bin").mkdir(parents=True)
         (self.root / ".venv/bin/python").symlink_to(sys.executable)
         self.spool = self.root / "out/run-spool.sqlite3"
+        self.inbox = self.root / "out/watchdog/orchestrator-inbox.jsonl"
         self.env = {"HOME": str(self.root), "PATH": os.environ["PATH"],
-                    "CARR_RUN_SPOOL_DB": str(self.spool)}
+                    "CARR_RUN_SPOOL_DB": str(self.spool), "CARR_JOB_ROOT": str(self.root)}
 
     def invoke(self, code, options=()):
         return subprocess.run(["/bin/zsh", str(self.root / "bin/run-scheduled.sh"), *options,
@@ -460,6 +463,7 @@ class ScheduledRunTests(unittest.TestCase):
         self.assertEqual([r[:3] for r in rows], [("test-service", "launchd.run", "succeeded")])
         self.assertNotIn("--evidence-ref", json.loads(rows[0][3]))
         self.assertFalse((self.root / "out/run-scheduled-receipts").exists())
+        self.assertFalse(self.inbox.exists())
 
     def test_failed_delivery_queues_the_failure_and_preserves_the_child_exit(self):
         result = self.invoke(7)
@@ -469,12 +473,41 @@ class ScheduledRunTests(unittest.TestCase):
         args = json.loads(rows[0][3])
         self.assertEqual(args[args.index("--failure-class") + 1], "exit_7")
 
+    def test_nonzero_exit_reports_to_inbox_before_the_run_recorder(self):
+        (self.root / "tools/ops-spool.py").write_text(
+            "from pathlib import Path\n"
+            "assert Path('out/watchdog/orchestrator-inbox.jsonl').is_file()\n")
+        result = self.invoke(7)
+        self.assertEqual((result.returncode, result.stderr), (7, "child-err"))
+        self.assertTrue(self.inbox.exists())
+        alert, = (json.loads(line) for line in self.inbox.read_text().splitlines())
+        self.assertEqual(alert["owner"], "orchestrator")
+        self.assertEqual(alert["finding"]["kind"], "job_failed")
+        self.assertEqual(alert["finding"]["subject"], "test-service")
+        self.assertEqual(alert["finding"]["run_key"], "launchd.run")
+        self.assertEqual(alert["finding"]["exit_code"], 7)
+        self.assertIn("test-service/launchd.run exit 7", alert["finding"]["reason"])
+        self.assertIn("recorder_exit=0", (self.root / "out/run-scheduled.log").read_text())
+
+        self.assertEqual(self.invoke(0).returncode, 0)
+        self.assertEqual(self.inbox.read_text(), "")
+
+    def test_reporter_error_is_visible_and_preserves_the_child_exit(self):
+        self.inbox.parent.parent.mkdir()
+        self.inbox.parent.touch()
+        result = self.invoke(7)
+        self.assertEqual(result.returncode, 7)
+        self.assertIn("could not report test-service/launchd.run exit 7", result.stderr)
+        self.assertEqual(self.rows()[0][:3], ("test-service", "launchd.run", "failed"))
+
     def test_configuration_skip_and_timeout_keep_their_meaning(self):
         for code, state in ((78, "skipped"), (124, "timed_out"), (137, "timed_out"), (143, "cancelled")):
             with self.subTest(code=code):
                 result = self.invoke(code)
                 self.assertEqual(result.returncode, code)
                 self.assertEqual(self.rows()[-1][2], state)
+                alert, = self.inbox.read_text().splitlines()
+                self.assertEqual(json.loads(alert)["finding"]["exit_code"], code)
 
     def test_success_heartbeat_throttles_only_recording_and_failure_resets_it(self):
         options = ("--heartbeat-interval", "3600")

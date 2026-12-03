@@ -50,7 +50,6 @@ if [ -n "$receipt_file" ]; then
   else
     "$@" > "$receipt_file"
     rc=$?
-    cat "$receipt_file"
   fi
 else
   "$@"
@@ -58,6 +57,12 @@ else
 fi
 
 ENDED="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+mkdir -p "$REPO/out" 2>/dev/null
+if ! "$PY" "$REPO/tools/job-watchdog.py" scheduled-exit \
+    --service "$SERVICE" --run-key "$RUN_KEY" --exit-code "$rc" >> "$LOG" 2>&1; then
+  print -ru2 -- "run-scheduled: could not report $SERVICE/$RUN_KEY exit $rc (see $LOG)"
+fi
 
 case $rc in
   0)         state=succeeded ;;
@@ -74,6 +79,7 @@ esac
 
 detail="$RUN_KEY exited $rc"
 if [ -n "$receipt_file" ]; then
+  [ "$SERVICE" = "outlook-intake" ] || cat "$receipt_file"
   receipt="$("$PY" - "$receipt_file" "$state" "$SERVICE" <<'PY_RECEIPT'
 import json
 import re
@@ -221,8 +227,6 @@ fi
 
 corr=()
 [ -n "${CARR_CORRELATION_ID:-}" ] && corr=(--correlation "$CARR_CORRELATION_ID")
-
-mkdir -p "$REPO/out" 2>/dev/null
 
 STATE_DIR="${CARR_RUN_SCHEDULED_STATE_DIR:-$REPO/out/run-scheduled-state}"
 
