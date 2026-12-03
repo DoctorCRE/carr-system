@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { drainPushOutbox, scheduledPushOutbox } from "../src/web-push-outbox.ts";
+import pg from "pg";
+import { deliverDocSkillPush } from "../src/web-push-doc-skill.ts";
+import { drainPushOutbox, WebPushOutbox, wakePushOutbox } from "../src/web-push-outbox.ts";
 import { submitPush } from "../src/web-push-sender.ts";
 
 const vapid = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
@@ -103,6 +106,196 @@ test("database failure and disabled scheduler submit nothing", async () => {
       },
     ),
   );
-  await scheduledPushOutbox({ DATABASE_URL_WRITER: "invalid-fixture-dsn" });
+  wakePushOutbox(
+    {
+      DATABASE_URL_WRITER: "invalid-fixture-dsn",
+      WEB_PUSH_OUTBOX: {
+        getByName() {
+          assert.fail("disabled outbox");
+        },
+      },
+    },
+    {
+      waitUntil() {
+        assert.fail("disabled outbox");
+      },
+    },
+  );
   assert.equal(sends, 0);
+});
+
+function alarmStorage() {
+  const state = new Map<string, unknown>();
+  let alarm: number | null = null;
+  return {
+    get time() {
+      return alarm;
+    },
+    async setAlarm(time: number) {
+      alarm = time;
+    },
+    async deleteAlarm() {
+      alarm = null;
+    },
+    async get(key: string) {
+      return state.get(key);
+    },
+    async put(key: string, value: unknown) {
+      state.set(key, value);
+    },
+  };
+}
+
+function outboxRequest(action: "wake" | "bootstrap") {
+  return new Request(`https://web-push.internal/${action}`, { method: "POST" });
+}
+
+test("committed admission starts a drain in waitUntil and alarms honor the stored retry time", async (t) => {
+  let now = 1_800_000_000_000;
+  let dueAt: number | null = null;
+  const alarm = alarmStorage();
+  t.mock.method(Date, "now", () => now);
+  const client = new pg.Client();
+  const outcomes: string[] = [];
+  t.mock.method(client, "query", async (query: string | { values: [string, string] }) => {
+    if (typeof query === "string") return { rows: [] };
+    const [op, input] = query.values;
+    if (op === "policy") return { rows: [{ result: { batch_size: 4, request_ms: 1500, run_ms: 15000 } }] };
+    if (op === "claim") {
+      const claim = dueAt !== null && dueAt <= now ? { state: "submitting", id: "row", attempt_id: "attempt" } : null;
+      return { rows: [{ result: claim }] };
+    }
+    if (op === "preflight") return { rows: [{ result: delivery }] };
+    if (op === "settle") {
+      const { outcome, retry_after } = JSON.parse(input);
+      outcomes.push(outcome);
+      dueAt = outcome === "retry" ? now + retry_after * 1000 : null;
+      return { rows: [{ result: { state: outcome } }] };
+    }
+    assert.equal(op, "next_due");
+    return { rows: [{ result: dueAt }] };
+  });
+  const env = {
+    DATABASE_URL_WRITER: "invalid-fixture-dsn",
+    WEB_PUSH_ENABLED: "true",
+    VAPID_PUBLIC_KEY: keys.publicKey,
+    WEB_PUSH_VAPID_PRIVATE_KEY: keys.privateKey,
+    WEB_PUSH_VAPID_SUBJECT: keys.subject,
+  };
+  const state = { storage: alarm };
+  const sender = new WebPushOutbox(state, env, () =>
+    drainPushOutbox(client, keys, async () => {
+      assert.ok(alarm.time !== null, "an interrupted drain must leave a recovery alarm");
+      return outcomes.length
+        ? new Response(null, { status: 201 })
+        : new Response(null, { status: 429, headers: { "Retry-After": "120" } });
+    }),
+  );
+  const pending: Promise<unknown>[] = [];
+  const admission = { ok: true as const, admitted: 1, notification_id: delivery.notification_id };
+  const event = {
+    partner: "joe",
+    event_key: delivery.notification_id,
+    kind: "doc_skill_question",
+    title: "A test question",
+    open_url: "/doc-chats",
+  };
+  const store = {
+    query: async () => {
+      dueAt = now;
+      return { rows: [{ result: admission }] };
+    },
+  };
+  assert.deepEqual(
+    await deliverDocSkillPush(
+      store,
+      event,
+      { ...env, WEB_PUSH_OUTBOX: { getByName: () => ({ fetch: (request: Request) => sender.fetch(request) }) } },
+      {
+        waitUntil: (work: Promise<unknown>) => {
+          pending.push(work);
+        },
+      },
+    ),
+    admission,
+  );
+  assert.equal(pending.length, 1);
+  await Promise.all(pending);
+  assert.deepEqual(outcomes, ["retry"]);
+  assert.equal(alarm.time, now + 120000);
+
+  now += 60000;
+  await sender.fetch(outboxRequest("wake"));
+  assert.deepEqual(outcomes, ["retry"]);
+  assert.equal(alarm.time, now + 60000);
+
+  now += 60000;
+  await new WebPushOutbox(state, env, () =>
+    drainPushOutbox(client, keys, async () => new Response(null, { status: 201 })),
+  ).alarm();
+  assert.deepEqual(outcomes, ["retry", "provider_accepted"]);
+  assert.equal(alarm.time, null);
+});
+
+test("the first watch tick hands existing rows to alarms even if PostgreSQL is unavailable", async (t) => {
+  t.mock.method(console, "error", () => {});
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const storage = alarmStorage();
+  const ctx = { storage };
+  const env = { DATABASE_URL_WRITER: "invalid-fixture-dsn" };
+  let calls = 0;
+  const drain = async () => {
+    calls++;
+    if (calls === 1) throw new Error("database unavailable");
+    if (calls === 2) return now + 120000;
+    return null;
+  };
+  await new WebPushOutbox(ctx, env, drain).fetch(outboxRequest("bootstrap"));
+  assert.equal(storage.time, now + 60000);
+  await new WebPushOutbox(ctx, env, drain).fetch(outboxRequest("bootstrap"));
+  assert.equal(calls, 1);
+
+  now += 60000;
+  await new WebPushOutbox(ctx, env, drain).alarm();
+  assert.equal(storage.time, now + 120000);
+  now += 120000;
+  await new WebPushOutbox(ctx, env, drain).alarm();
+  assert.equal(calls, 3);
+  assert.equal(storage.time, null);
+});
+
+test("admission during a drain gets a follow-up even after an empty due-time read", async (t) => {
+  const now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const storage = alarmStorage();
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let calls = 0;
+  const sender = new WebPushOutbox({ storage }, { DATABASE_URL_WRITER: "invalid-fixture-dsn" }, async () => {
+    calls++;
+    if (calls === 1) {
+      reading.resolve();
+      await release.promise;
+    }
+    return null;
+  });
+  const first = sender.fetch(outboxRequest("wake"));
+  await reading.promise;
+  const second = sender.fetch(outboxRequest("wake"));
+  release.resolve();
+  await Promise.all([first, second]);
+  assert.equal(calls, 1);
+  assert.equal(storage.time, now + 1000);
+  await sender.alarm();
+  assert.equal(calls, 2);
+  assert.equal(storage.time, null);
+});
+
+test("Wrangler schedules deal watches every five minutes in both environments", () => {
+  const config = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+  const triggers = config.slice(config.indexOf("[triggers]"));
+  assert.match(triggers, /^\[triggers\]\s+crons = \["\*\/5 \* \* \* \*"\]/m);
+  assert.match(triggers, /^\[env\.staging\.triggers\]\s+crons = \["\*\/5 \* \* \* \*"\]/m);
+  assert.doesNotMatch(triggers, /"\* \* \* \* \*"/);
 });
