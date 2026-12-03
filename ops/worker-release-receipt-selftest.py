@@ -181,6 +181,7 @@ class DiscoveryRecoveryTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.host = object.__new__(Host)
+        self.host.source = self.root
         self.host.worker_receipt = None
         self.host.recover = Mock()
         self.host.alert = Mock()

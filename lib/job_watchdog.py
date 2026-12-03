@@ -248,6 +248,9 @@ def reconcile(root, config, found, observed_jobs, now=None, outlook=None):
     for key, prior in previous.items():
         if prior.get("source") in {"social-batch-report", SCHEDULED_EXIT}:
             continue
+        # Runtime refresh clears its breaker when it verifies recovery.
+        if prior.get("subject") == "com.carr.studio-runtime-auto-refresh" and "release_sha" in prior:
+            continue
         if prior.get("source") == "outlook-outcomes" and prior["subject"] not in observed_jobs:
             continue
         if key == MISSING_VERDICT and key not in current:
@@ -269,7 +272,7 @@ def report_scheduled_exit(root: Path, config, service: str, run_key: str, exit_c
     # Keep exit reports independent of the scan lock, which covers the Outlook request.
     with locked(path.with_suffix(".scheduled-exit.lock")):
         previous = read_latest(path).get(key, {})
-        if not exit_code and (not previous or previous.get("cleared_at")):
+        if not exit_code and not previous:
             return
         now = time.time() if now is None else now
         if exit_code:
@@ -280,7 +283,7 @@ def report_scheduled_exit(root: Path, config, service: str, run_key: str, exit_c
                        "first_seen": first_seen, "cleared_at": None}
             if finding != previous:
                 append(path, finding)
-        else:
+        elif not previous.get("cleared_at"):
             append(path, {**previous, "cleared_at": stamp(now)})
         deliver_findings(root, config, now)
 

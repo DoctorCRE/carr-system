@@ -32,9 +32,9 @@ class ScheduledRunTests(unittest.TestCase):
         self.env = {"HOME": str(self.root), "PATH": os.environ["PATH"],
                     "CARR_RUN_SPOOL_DB": str(self.spool), "CARR_JOB_ROOT": str(self.root)}
 
-    def invoke(self, code, options=()):
-        return subprocess.run(["/bin/zsh", str(self.root / "bin/run-scheduled.sh"), *options,
-                               "test-service", "launchd.run", "/bin/sh", "-c",
+    def invoke(self, code, options=(), *, shell_options=(), service="test-service"):
+        return subprocess.run(["/bin/zsh", *shell_options, str(self.root / "bin/run-scheduled.sh"), *options,
+                               service, "launchd.run", "/bin/sh", "-c",
                                f"printf child-out; printf child-err >&2; exit {code}"],
                               cwd=self.root, env=self.env, text=True, capture_output=True, timeout=15)
 
@@ -491,6 +491,28 @@ class ScheduledRunTests(unittest.TestCase):
 
         self.assertEqual(self.invoke(0).returncode, 0)
         self.assertEqual(self.inbox.read_text(), "")
+
+    def test_errexit_reports_and_records_failure_for_every_child_output_path(self):
+        for service in ("test-service", "outlook-intake", "outlook-triage"):
+            with self.subTest(service=service):
+                result = self.invoke(7, shell_options=("-e",), service=service)
+                self.assertEqual(result.returncode, 7)
+                self.assertTrue(self.inbox.exists())
+                alerts = [json.loads(line)["finding"] for line in self.inbox.read_text().splitlines()]
+                self.assertIn((service, 7), [(alert["subject"], alert["exit_code"]) for alert in alerts])
+                self.assertIn((service, "launchd.run", "failed"), [row[:3] for row in self.rows()])
+
+    def test_errexit_preserves_child_status_when_the_run_recorder_fails(self):
+        (self.root / "tools/ops-spool.py").write_text("raise SystemExit(9)\n")
+        result = self.invoke(7, shell_options=("-e",))
+        self.assertEqual(result.returncode, 7)
+        self.assertIn("recorder_exit=9", (self.root / "out/run-scheduled.log").read_text())
+
+    def test_errexit_preserves_child_status_when_the_report_log_cannot_open(self):
+        (self.root / "out/run-scheduled.log").mkdir(parents=True)
+        result = self.invoke(7, shell_options=("-e",))
+        self.assertEqual(result.returncode, 7)
+        self.assertIn("could not report test-service/launchd.run exit 7", result.stderr)
 
     def test_reporter_error_is_visible_and_preserves_the_child_exit(self):
         self.inbox.parent.parent.mkdir()

@@ -36,29 +36,27 @@ PY="$REPO/.venv/bin/python"
 receipt_file=""
 degraded_repeat=0
 if [[ "$SERVICE" = outlook-(intake|triage|outbox) ]]; then
-  mkdir -p "$REPO/out" 2>/dev/null
+  mkdir -p "$REPO/out" 2>/dev/null || :
   receipt_file="$(mktemp "$REPO/out/outlook-intake-receipt.XXXXXX")" || receipt_file=""
   trap 'rm -f "$receipt_file"' EXIT
 fi
 
 STARTED="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
+rc=0
 if [ -n "$receipt_file" ]; then
   if [ "$SERVICE" = "outlook-intake" ]; then
-    "$@" > "$receipt_file" 2>> "$LOG"
-    rc=$?
+    "$@" > "$receipt_file" 2>> "$LOG" || rc=$?
   else
-    "$@" > "$receipt_file"
-    rc=$?
+    "$@" > "$receipt_file" || rc=$?
   fi
 else
-  "$@"
-  rc=$?
+  "$@" || rc=$?
 fi
 
 ENDED="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
-mkdir -p "$REPO/out" 2>/dev/null
+mkdir -p "$REPO/out" 2>/dev/null || :
 if ! "$PY" "$REPO/tools/job-watchdog.py" scheduled-exit \
     --service "$SERVICE" --run-key "$RUN_KEY" --exit-code "$rc" >> "$LOG" 2>&1; then
   print -ru2 -- "run-scheduled: could not report $SERVICE/$RUN_KEY exit $rc (see $LOG)"
@@ -249,8 +247,8 @@ if [ "$should_record" -eq 1 ]; then
     --exit-code "$rc" --started-at "$STARTED" --ended-at "$ENDED" \
     --source-kind wrapper --source-ref bin/run-scheduled.sh \
     --detail "$detail" "${fclass[@]}" "${corr[@]}"
-  "${argv[@]}" >> "$LOG" 2>&1
-  recorder_exit=$?
+  recorder_exit=0
+  "${argv[@]}" >> "$LOG" 2>&1 || recorder_exit=$?
   record_action=recorded
   if [ "$recorder_exit" -eq 0 ] && [ "$state" = "succeeded" ] && [ "${HEARTBEAT_INTERVAL:-0}" -gt 0 ] 2>/dev/null; then
     mkdir -p "$STATE_DIR" 2>/dev/null
@@ -266,6 +264,6 @@ if [ "$state" != "succeeded" ] && [ "${HEARTBEAT_INTERVAL:-0}" -gt 0 ] 2>/dev/nu
   rm -f "$STATE_FILE" 2>/dev/null
 fi
 
-print -r -- "$(date -u '+%Y-%m-%dT%H:%M:%SZ') run-scheduled key=$RUN_KEY service=$SERVICE child_exit=$rc state=$state record_action=$record_action recorder_exit=$recorder_exit argv=${argv[*]}" >> "$LOG"
+print -r -- "$(date -u '+%Y-%m-%dT%H:%M:%SZ') run-scheduled key=$RUN_KEY service=$SERVICE child_exit=$rc state=$state record_action=$record_action recorder_exit=$recorder_exit argv=${argv[*]}" >> "$LOG" || :
 
 exit $rc

@@ -101,6 +101,24 @@ class HookTests(unittest.TestCase):
             finding, = (json.loads(line)["finding"] for line in inbox.read_text().splitlines())
             self.assertIn("exit 8", finding["reason"])
 
+    def test_repeated_success_repairs_an_interrupted_inbox_clear(self):
+        config = watchdog.load_config(ROOT / "ops/config/job-watchdog.json")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inbox = root / config["paths"]["orchestrator_inbox"]
+            ledger = root / config["paths"]["findings"]
+            watchdog.report_scheduled_exit(root, config, "fixture", "launchd.run", 7, 1000)
+            with patch.object(watchdog.os, "replace", side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    watchdog.report_scheduled_exit(root, config, "fixture", "launchd.run", 0, 1001)
+            cleared = ledger.read_bytes()
+            self.assertTrue(next(iter(watchdog.read_latest(ledger).values()))["cleared_at"])
+            self.assertIn("exit 7", inbox.read_text())
+
+            watchdog.report_scheduled_exit(root, config, "fixture", "launchd.run", 0, 1002)
+            self.assertEqual(inbox.read_text(), "")
+            self.assertEqual(ledger.read_bytes(), cleared)
+
     def test_inbox_compacts_reminders_and_keeps_all_pending_findings(self):
         config = watchdog.load_config(ROOT / "ops/config/job-watchdog.json")
         with tempfile.TemporaryDirectory() as directory:

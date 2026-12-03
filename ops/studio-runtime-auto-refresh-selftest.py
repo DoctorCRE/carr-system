@@ -336,6 +336,7 @@ class ReleaseTests(unittest.TestCase):
         from lib.worker_release_receipt import discover as real_discover
         with tempfile.TemporaryDirectory() as temporary:
             host = object.__new__(Host)
+            host.source = Path(temporary)
             host.worker_receipt = None
             host.recover = Mock()
             host.installed = Mock(return_value=B)

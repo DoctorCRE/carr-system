@@ -17,9 +17,11 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "lib"))
 sys.path.insert(0, str(ROOT / "ops"))
 import job_watchdog as watchdog
+from lib.studio_runtime_auto_refresh import Host, LABEL, tick
 
 
 class WatchdogTests(unittest.TestCase):
@@ -372,6 +374,35 @@ class WatchdogTests(unittest.TestCase):
         with patch.object(watchdog, "collect", return_value={"jobs": [], "disk_free_percent": 50}):
             self.assertEqual(watchdog.scan(self.root, self.config), 0)
         self.assertIn("fixture/launchd.run exit 7", watchdog.digest(self.root, self.config))
+
+    def test_scan_preserves_open_runtime_refresh_breaker(self):
+        host = object.__new__(Host)
+        host.source = self.root
+        release = "a" * 40
+        host.alert(release, 1000)
+        watchdog.report_scheduled_exit(self.root, self.config, "studio-runtime-auto-refresh", "launchd.run", 1, 1001)
+        facts = {"jobs": [{"label": LABEL}], "disk_free_percent": 50}
+        with patch.object(watchdog, "collect", return_value=facts):
+            self.assertEqual(watchdog.scan(self.root, self.config), 0)
+        inbox = self.root / self.config["paths"]["orchestrator_inbox"]
+        findings = [json.loads(line)["finding"] for line in inbox.read_text().splitlines()]
+        self.assertTrue(any(row.get("release_sha") == release and "install retries stopped" in row["reason"]
+                            for row in findings))
+
+    def test_verified_runtime_clears_breaker_finding(self):
+        host = object.__new__(Host)
+        host.source = self.root
+        release = "a" * 40
+        host.alert(release, 1000)
+        with patch.multiple(host, create=True, recover=lambda: None, release=lambda: release,
+                            installed=lambda: release, verify_current=lambda sha: None):
+            self.assertEqual(tick(self.root / "refresh", host, now=1600), "current")
+        ledger = self.root / self.config["paths"]["findings"]
+        self.assertTrue(next(iter(watchdog.read_latest(ledger).values()))["cleared_at"])
+        with patch.object(watchdog, "collect", return_value={"jobs": [], "disk_free_percent": 50}):
+            self.assertEqual(watchdog.scan(self.root, self.config), 0)
+        inbox = self.root / self.config["paths"]["orchestrator_inbox"]
+        self.assertEqual(inbox.read_text(), "")
 
     def test_scan_retires_legacy_polled_failures_and_keeps_their_history(self):
         path = self.root / self.config["paths"]["findings"]
