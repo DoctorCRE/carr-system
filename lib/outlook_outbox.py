@@ -705,8 +705,10 @@ def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door |
             _record(book, path, receipt, counts)
         if after or unresolved:
             counts['deferred'] += 1
-        # A clean last page cannot settle evidence seen earlier in this scan.
-        _save(cursor_path, dict(after, unresolved=True) if after and unresolved else after)
+        # The legacy reader forwards its saved cursor to CARR verbatim.
+        if isinstance(book, Engine) and after and unresolved:
+            after['unresolved'] = True
+        _save(cursor_path, after)
         cap_path = root / 'daily-cap-state'
         today = datetime.fromtimestamp(ports.now(), settings.timezone).date().isoformat()
         previous = json.loads(cap_path.read_text()) if cap_path.exists() else {}

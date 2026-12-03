@@ -1341,6 +1341,40 @@ finally:
         self.assertEqual(len(lost_ack), 1)
         self.assertEqual(self.sent, [])
 
+    def test_legacy_reconciliation_cursor_can_advance_after_rollback(self):
+        draft = self.worker.SubmittedDraft.parse(self.draft, self.settings)
+        self.ports.out.mkdir(parents=True)
+        send_mod.Ledger(self.ports.out / send_mod.LEDGER).append(
+            draft.key, 'send', 'pressing', send_mod.fingerprint(draft.mail), NOW)
+        self.clock.t += send_mod.DUPLICATE_WINDOW + 1
+        next_cursor = self.draft['proposal_id']
+
+        def carr(verb, args):
+            self.assertEqual(verb, 'outbox-for-sender')
+            response = dict(schema_version='email-outbox.v1', owner='joe', drafts=[])
+            if args.get('mode') != 'reconcile':
+                return response
+            if not args.get('after'):
+                return dict(response, mode='reconcile', drafts=[self.draft], next_cursor=next_cursor)
+            validator = subprocess.run(['node', '--input-type=module', '-e', """
+import { readFileSync } from 'node:fs';
+import { emailProposalTools } from './mcp-server/src/email-proposals.js';
+import { assertClosedTopLevel } from './mcp-server/src/mutation-registry.ts';
+const verb = 'outbox-for-sender';
+assertClosedTopLevel(verb, emailProposalTools({})[verb], JSON.parse(readFileSync(0, 'utf8')));
+"""], input=json.dumps(args), text=True, capture_output=True, cwd=ROOT, timeout=10)
+            self.assertEqual(validator.returncode, 0, validator.stderr)
+            self.assertEqual(args['after'], next_cursor)
+            return dict(response, mode='reconcile')
+
+        self.ports.carr = carr
+        self.assertGreater(self.worker.run(self.settings, self.ports)['deferred'], 0)
+        saved = json.loads((self.ports.out / 'outbox' / 'reconcile-cursor').read_text())
+        reader = self.worker.RecordLayer(carr, self.settings.owner, self.ports.out)
+        self.assertEqual(reader.unconfirmed(saved), ([], {}))
+        self.assertEqual(saved, {'after': next_cursor})
+        self.assertEqual(self.sent, [])
+
     def test_corrupt_receipt_fences_its_key_and_preserves_other_press_fences(self):
         draft = self.worker.SubmittedDraft.parse(self.draft, self.settings)
         root = self.ports.out / 'outbox'
