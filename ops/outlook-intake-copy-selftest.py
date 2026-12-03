@@ -355,14 +355,20 @@ int close(int fd) {
     def test_helper_launches_only_fixed_intake_and_outbox_commands(self):
         (self.root / 'bin').mkdir()
         (self.root / 'bin/run-scheduled.sh').write_text('printf "%s\\n" "$@"\nexit 23\n')
-        for service, mode, tail in (
-                ('intake', '--run-intake', ['-c', 'from lib.outlook_intake import main; raise SystemExit(main())']),
-                ('outbox', '--run-outbox', ['-m', 'lib.outlook_outbox'])):
-            with self.subTest(service=service):
-                result = self.copy(mode, cwd=self.root)
-                self.assertEqual(result.returncode, 23)
-                self.assertEqual(result.stdout.decode().splitlines(), [f'outlook-{service}',
-                    f'outlook.{service}', str(self.root / '.venv/bin/python'), *tail])
+        python = self.root / '.venv/bin/python'
+        python.parent.mkdir(parents=True)
+        python.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit 24\n')
+        python.chmod(0o700)
+
+        intake = self.copy('--run-intake', cwd=self.root)
+        self.assertEqual(intake.returncode, 23)
+        self.assertEqual(intake.stdout.decode().splitlines(), ['outlook-intake',
+            'outlook.intake', str(python), '-c',
+            'from lib.outlook_intake import main; raise SystemExit(main())'])
+
+        outbox = self.copy('--run-outbox', cwd=self.root)
+        self.assertEqual(outbox.returncode, 24)
+        self.assertEqual(outbox.stdout.decode().splitlines(), ['-m', 'lib.outlook_outbox_live'])
         self.assertNotEqual(self.copy('--run-outbox', '/tmp/command').returncode, 0)
 
     def test_runtime_refuses_a_settings_profile_that_differs_from_the_granted_binary(self):
@@ -798,7 +804,8 @@ else:
         result = self.install()
         plist = plistlib.loads(rendered.read_bytes())
         self.assertEqual(plist['WorkingDirectory'], str(self.repo))
-        self.assertEqual(plist['StartCalendarInterval'], [{'Minute': n} for n in range(60)])
+        self.assertIs(plist['KeepAlive'], True)
+        self.assertNotIn('StartCalendarInterval', plist)
         self.assertEqual(plist['ProgramArguments'], [str(self.helper), '--run-outbox'])
         self.assertEqual(self.helper.read_bytes(), before)
         self.assertEqual(stat.S_IMODE((self.repo / 'out/outlook-outbox-launchd.log').stat().st_mode), 0o600)

@@ -138,6 +138,20 @@ class HostTests(unittest.TestCase):
         self.assertTrue(self.host.drained())
         self.host.locks.close()
 
+    def test_keepalive_outbox_drains_when_send_locks_are_idle(self):
+        self.host.plist_path(LABELS[2]).write_bytes(plistlib.dumps({'KeepAlive': True}))
+        self.host.command.return_value.stdout = f'123 0 {LABELS[2]}'
+        directory = self.settings.send_state / 'outbox'
+        directory.mkdir(parents=True)
+        with (directory / 'lock').open('a') as sender:
+            fcntl.flock(sender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(self.host.drained())
+        self.host.command.return_value.stdout += f'\n234 0 {LABELS[0]}'
+        self.assertFalse(self.host.drained())
+        self.host.command.return_value.stdout = f'123 0 {LABELS[2]}'
+        self.assertTrue(self.host.drained())
+        self.host.locks.close()
+
     def test_snapshot_restores_artifacts_and_mixed_registration(self):
         self.settings.vendor.mkdir()
         binary = self.settings.vendor / 'decoder'
@@ -562,7 +576,7 @@ class HealthTests(unittest.TestCase):
             pinned.mkdir(parents=True)
             def render(path):
                 return path.read_bytes().replace(b'{{REPO}}', str(settings.repo).encode()).replace(
-                    b'{{COPY_HELPER}}', str(root / 'helper').encode()).replace(b'{{EXECUTABLE_PATH}}', b'/usr/bin')
+                    b'{{COPY_HELPER}}', b'/opt/fixture/carr-local/bin/outlook-helper').replace(b'{{EXECUTABLE_PATH}}', b'/usr/bin')
             settings.render_plist = render
             for label in LABELS:
                 (target / (label + '.plist')).write_bytes(plistlib.dumps({

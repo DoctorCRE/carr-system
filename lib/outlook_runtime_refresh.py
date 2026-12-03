@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
@@ -17,7 +18,8 @@ from lib.outlook_settings import load_settings
 from lib.scheduled_jobs import disabled, listed
 from ops.git_env import scrubbed_env
 
-LABELS = tuple('com.carr.outlook-' + service for service in ('intake', 'triage', 'outbox'))
+OUTBOX_LABEL = 'com.carr.outlook-outbox'
+LABELS = ('com.carr.outlook-intake', 'com.carr.outlook-triage', OUTBOX_LABEL)
 
 
 def refresh(host, *, apply=False, timeout=300):
@@ -205,7 +207,15 @@ class Host:
             self.locks = locks
             self.locked = True
         live = listed(self.command('launchctl', 'list').stdout)
-        return not any(live.get(label, {}).get('pid', '-').isdigit() for label in LABELS)
+        active = {label for label in LABELS if live.get(label, {}).get('pid', '-').isdigit()}
+        if active != {OUTBOX_LABEL}:
+            return not active
+        try:
+            plist = plistlib.loads(self.plist_path(OUTBOX_LABEL).read_bytes())
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            return False
+        # The locks fence a new sweep while swap removes the idle listener.
+        return isinstance(plist, dict) and plist.get('KeepAlive') is True
 
     def swap(self):
         state = json.loads((self.journal / 'state.json').read_text())

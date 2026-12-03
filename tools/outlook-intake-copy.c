@@ -283,10 +283,11 @@ extern char **environ;
    whole job's file access to it (a grant on a child process is ignored). Both
    commands are fixed here; callers cannot supply a program or arguments. */
 static int run_job(int outbox) {
-    char *command[] = {"/bin/zsh", OUTLOOK_REPO "/bin/run-scheduled.sh", outbox ? "outlook-outbox" : "outlook-intake",
-                       outbox ? "outlook.outbox" : "outlook.intake", OUTLOOK_REPO "/.venv/bin/python",
-                       outbox ? "-m" : "-c", outbox ? "lib.outlook_outbox" :
-                       "from lib.outlook_intake import main; raise SystemExit(main())", NULL};
+    char *intake[] = {"/bin/zsh", OUTLOOK_REPO "/bin/run-scheduled.sh", "outlook-intake",
+                      "outlook.intake", OUTLOOK_REPO "/.venv/bin/python", "-c",
+                      "from lib.outlook_intake import main; raise SystemExit(main())", NULL};
+    char *listener[] = {OUTLOOK_REPO "/.venv/bin/python", "-m", "lib.outlook_outbox_live", NULL};
+    char **command = outbox ? listener : intake;
     pid_t child;
     errno = posix_spawn(&child, command[0], NULL, NULL, command, environ);
     if (errno) fail();

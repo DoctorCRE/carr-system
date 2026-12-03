@@ -51,3 +51,6 @@ PyJWT[crypto]>=2.10
 
 # Product deal reading and post-call evidence checks use the official SDK.
 typesafe-sdk>=0.7.5
+
+# Outlook outbox live channel.
+websockets>=16,<17
