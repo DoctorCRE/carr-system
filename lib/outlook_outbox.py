@@ -683,9 +683,8 @@ def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door |
             _record(book, path, receipt, counts)
         cursor_path = root / book.cursor_file
         cursor = json.loads(cursor_path.read_text()) if cursor_path.exists() else {}
+        unresolved = cursor.pop('unresolved', False)
         late, after = book.unconfirmed(cursor)
-        if after:
-            counts['deferred'] += 1
         for row in late:
             try:
                 draft = SubmittedDraft.parse(row, settings, reconciliation=True)
@@ -695,7 +694,7 @@ def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door |
                 if result.state is not send.State.DONE:
                     if result.reason in ('another_write_running', 'sent_time_unavailable',
                                          'previous_attempt_unconfirmed', f'unconfirmed_after_{send.DUPLICATE_WINDOW}'):
-                        counts['deferred'] += 1
+                        unresolved = True
                     continue
                 receipt = draft.receipt(result)
                 path = _receipt_path(ports.out, draft.key)
@@ -704,7 +703,10 @@ def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door |
                 counts['receipt_failed'] += 1
                 continue
             _record(book, path, receipt, counts)
-        _save(cursor_path, after)
+        if after or unresolved:
+            counts['deferred'] += 1
+        # A clean last page cannot settle evidence seen earlier in this scan.
+        _save(cursor_path, dict(after, unresolved=True) if after and unresolved else after)
         cap_path = root / 'daily-cap-state'
         today = datetime.fromtimestamp(ports.now(), settings.timezone).date().isoformat()
         previous = json.loads(cap_path.read_text()) if cap_path.exists() else {}

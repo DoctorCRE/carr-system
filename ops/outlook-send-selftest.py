@@ -2153,6 +2153,31 @@ class EngineOutboxTests(unittest.TestCase):
         self.assertEqual(door.drafts[self.draft['proposal_id']]['status'], 'sent')
         self.assertEqual(len(self.sent), 1)
 
+    def test_unresolved_send_keeps_short_followup_across_a_clean_final_page(self):
+        door = self.door()
+        settings = replace(self.settings, engine_outbox=True, engine_credentials=Path('/fixture/engine.env'))
+        self.ports.mailbox = FakeMailbox()
+        with patch.object(self.worker, 'load_settings', return_value=settings), \
+             patch.object(self.worker.engine_mail, 'connect', return_value=door), \
+             patch.object(send_mod, 'default_ports', return_value=self.ports), \
+             patch.object(self.worker, 'receipt_line', return_value=''), redirect_stdout(StringIO()):
+            self.assertEqual(self.worker.main(), 1)
+            self.clock.t += send_mod.DUPLICATE_WINDOW + 1
+            self.assertEqual(self.worker.main(), 1)
+            original = door.drafts[self.draft['proposal_id']]
+            for index in range(100):
+                draft_id = f'22222222-2222-4222-8222-{index:012x}'
+                door.drafts[draft_id] = dict(original, draft_id=draft_id)
+
+            self.assertEqual(self.worker.main(), 78)
+            self.ports.mailbox = self.mailbox
+            self.assertEqual(self.worker.main(), 78)
+            self.assertEqual(original['status'], 'failed')
+            self.assertEqual(self.worker.main(), 78)
+            self.assertEqual(original['status'], 'sent')
+            self.assertEqual(self.worker.main(), 0)
+        self.assertEqual(len(self.sent), 1)
+
     def test_unconfirmed_pages_resume_without_retrying_rows_missing_local_evidence(self):
         door = self.door()
         first = next(iter(door.drafts.values()))

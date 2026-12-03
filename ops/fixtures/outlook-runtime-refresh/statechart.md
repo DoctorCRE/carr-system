@@ -3,13 +3,13 @@
 ```mermaid
 stateDiagram-v2
     [*] --> Idle
-    Idle --> Current: requested SHA already installed
+    Idle --> Current: installed SHA and rendered outbox plist match
     Idle --> Planned: dry run
     Idle --> Quiescing: apply / persist recovery snapshot
     Quiescing --> Draining: disable three labels
     Draining --> Draining: active PID or lock held / wait
     Draining --> Restoring: bounded timeout / no swap
-    Draining --> Swapping: locks held and no active jobs / remove registrations
+    Draining --> Swapping: locks held and no active sweeps / remove registrations
     Swapping --> Verifying: installer and rendered plists installed
     Verifying --> Restoring: wrong SHA or ancestry / rollback artifacts
     Swapping --> Restoring: installer failure / rollback artifacts
@@ -20,7 +20,7 @@ stateDiagram-v2
     RecoveryRequired --> Restoring: rerun / recover before refreshing
 ```
 
-Invariants. Never bootout until the send and outbox locks are held and observed jobs are idle. Never swap before all three registrations are removed. Hold locks through verification and restoration. A timeout never changes runtime artifacts. Dry run and already-current do not mutate. Restoration errors preserve the recovery snapshot for rerun. No kickstart, signal or process termination command is issued.
+Invariants. Never bootout until the send and outbox locks are held and observed jobs are idle. A KeepAlive outbox listener may remain up while those locks fence its sweeps. Never swap before all three registrations are removed. Hold locks through verification and restoration. A timeout never changes runtime artifacts. Dry run and already-current do not mutate. Restoration errors preserve the recovery snapshot for rerun. No kickstart, signal or process termination command is issued.
 
 The model covers process failures and reruns. It excludes simultaneous manual installers, manual starts outside launchd and system power loss during filesystem restoration. Launchd can race the idle observation; held send/outbox locks fence that race from dispatch. A raced invocation can be removed only before it can acquire its write lock.
 

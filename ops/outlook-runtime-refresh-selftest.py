@@ -1,4 +1,5 @@
 """Synthetic transition coverage for the drained Outlook runtime refresh."""
+from dataclasses import replace
 import fcntl
 import json
 import os
@@ -13,7 +14,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from lib.outlook_runtime_refresh import refresh, Host, LABELS
+from lib.outlook_runtime_refresh import refresh, Host, LABELS, OUTBOX_LABEL
+from lib.outlook_settings import load_settings
+from outlook_test_support import write_settings
 from lib import scheduled_jobs as jobs
 from git_env import fixture_env
 
@@ -250,6 +253,54 @@ class HostTests(unittest.TestCase):
                 self.assertEqual(registered, {LABELS[0]})
                 self.assertFalse(self.host.recovery_pending())
 
+    def test_same_sha_refresh_reloads_outbox_when_engine_mode_toggles(self):
+        home = self.root / 'home'
+        write_settings(home, self.runtime, services=['intake', 'triage', 'outbox'])
+        scheduled = load_settings(home)
+        templates = self.runtime / 'ops/launchd'
+        templates.mkdir(parents=True)
+        for label in LABELS:
+            name = label + '.plist'
+            template = Path(__file__).resolve().parents[1] / 'ops/launchd' / name
+            (templates / name).write_bytes(template.read_bytes())
+            self.host.plist_path(label).write_bytes(scheduled.render_plist(templates / name))
+
+        self.host.previous = self.host.sha
+        self.host.validate = Mock()
+        self.host.verify = Mock()
+        installed = self.host.plist_path(OUTBOX_LABEL)
+        loaded = ['--run-outbox']
+
+        def command(*args, **kwargs):
+            output = ''
+            if args == ('launchctl', 'list') and loaded:
+                pid = '123' if loaded[-1] == '--listen-outbox' else '-'
+                output = f'{pid} 0 {OUTBOX_LABEL}'
+            elif args[:2] == ('launchctl', 'bootout'):
+                self.assertTrue(self.host.locked)
+                loaded.clear()
+            elif args[:2] == ('launchctl', 'bootstrap'):
+                self.assertTrue(self.host.locked)
+                self.assertEqual(Path(args[3]), installed)
+                loaded.append(plistlib.loads(installed.read_bytes())['ProgramArguments'][-1])
+            return subprocess.CompletedProcess(args, 0, output, '')
+
+        self.host.command = Mock(side_effect=command)
+        template = templates / (OUTBOX_LABEL + '.plist')
+        for engine, argument in ((True, '--listen-outbox'), (False, '--run-outbox')):
+            with self.subTest(engine_outbox=engine):
+                prior = replace(scheduled, engine_outbox=not engine)
+                installed.write_bytes(prior.render_plist(template))
+                loaded[:] = [plistlib.loads(installed.read_bytes())['ProgramArguments'][-1]]
+                self.host.settings = replace(scheduled, engine_outbox=engine)
+                self.assertEqual(refresh(self.host), 'dry run')
+                self.assertEqual(refresh(self.host, apply=True), 'refreshed')
+                self.assertEqual(loaded, [argument])
+                definition = plistlib.loads(installed.read_bytes())
+                self.assertEqual(definition.get('KeepAlive', False), engine)
+                self.assertEqual('StartCalendarInterval' in definition, not engine)
+                self.assertEqual(refresh(self.host, apply=True), 'already current')
+
     def failed_symlink_install(self):
         target = self.root / 'vendor-target'
         target.mkdir()
@@ -342,6 +393,7 @@ class HostTests(unittest.TestCase):
         self.host.recover()
         self.assert_symlink_restored(fixture)
         self.host.previous = self.host.sha
+        self.settings.render_plist = Mock(return_value=b'old plist')
         self.assertEqual(refresh(self.host, apply=True), 'already current')
 
     def test_runtime_git_restore_preserves_directory_and_lock_inode(self):

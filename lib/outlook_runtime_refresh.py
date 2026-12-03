@@ -108,7 +108,16 @@ class Host:
             raise ValueError('refresh requires all three Outlook services configured')
 
     def current(self):
-        return self.previous == self.sha
+        if self.previous != self.sha:
+            return False
+        try:
+            installed = self.plist_path(OUTBOX_LABEL).read_bytes()
+        except FileNotFoundError:
+            return False
+        return installed == self.render_plist(OUTBOX_LABEL)
+
+    def render_plist(self, label):
+        return self.settings.render_plist(self.runtime / 'ops/launchd' / (label + '.plist'))
 
     def plan(self):
         print(f'Outlook runtime {self.runtime}: {self.previous} -> {self.sha}')
@@ -228,7 +237,7 @@ class Host:
         self.command('/bin/zsh', self.runtime / 'bin/install-outlook-triage.sh', cwd=self.runtime)
         for label in LABELS:
             path = self.plist_path(label)
-            path.write_bytes(self.settings.render_plist(self.runtime / 'ops/launchd' / (label + '.plist')))
+            path.write_bytes(self.render_plist(label))
             path.chmod(0o644)
 
     def verify(self):
