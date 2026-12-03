@@ -26,6 +26,21 @@ const delivery = {
   target_ref: "al1_synthetic",
   ttl: 60,
 };
+const senderConfig = {
+  DATABASE_URL_WRITER: "invalid-fixture-dsn",
+  WEB_PUSH_ENABLED: "true",
+  VAPID_PUBLIC_KEY: keys.publicKey,
+  WEB_PUSH_VAPID_PRIVATE_KEY: keys.privateKey,
+  WEB_PUSH_VAPID_SUBJECT: keys.subject,
+};
+const docEvent = {
+  partner: "joe",
+  event_key: delivery.notification_id,
+  kind: "doc_skill_question",
+  title: "A test question",
+  open_url: "/doc-chats",
+};
+
 test("controlled HTTP outcomes use bounded encrypted requests and no delivery claim", async () => {
   for (const [status, outcome] of [
     [201, "provider_accepted"],
@@ -125,7 +140,6 @@ test("database failure and disabled scheduler submit nothing", async () => {
 });
 
 function alarmStorage() {
-  const state = new Map<string, unknown>();
   let alarm: number | null = null;
   return {
     get time() {
@@ -137,16 +151,10 @@ function alarmStorage() {
     async deleteAlarm() {
       alarm = null;
     },
-    async get(key: string) {
-      return state.get(key);
-    },
-    async put(key: string, value: unknown) {
-      state.set(key, value);
-    },
   };
 }
 
-function outboxRequest(action: "wake" | "bootstrap") {
+function outboxRequest(action: "wake" | "reconcile") {
   return new Request(`https://web-push.internal/${action}`, { method: "POST" });
 }
 
@@ -175,15 +183,8 @@ test("committed admission starts a drain in waitUntil and alarms honor the store
     assert.equal(op, "next_due");
     return { rows: [{ result: dueAt }] };
   });
-  const env = {
-    DATABASE_URL_WRITER: "invalid-fixture-dsn",
-    WEB_PUSH_ENABLED: "true",
-    VAPID_PUBLIC_KEY: keys.publicKey,
-    WEB_PUSH_VAPID_PRIVATE_KEY: keys.privateKey,
-    WEB_PUSH_VAPID_SUBJECT: keys.subject,
-  };
   const state = { storage: alarm };
-  const sender = new WebPushOutbox(state, env, () =>
+  const sender = new WebPushOutbox(state, senderConfig, () =>
     drainPushOutbox(client, keys, async () => {
       assert.ok(alarm.time !== null, "an interrupted drain must leave a recovery alarm");
       return outcomes.length
@@ -193,13 +194,6 @@ test("committed admission starts a drain in waitUntil and alarms honor the store
   );
   const pending: Promise<unknown>[] = [];
   const admission = { ok: true as const, admitted: 1, notification_id: delivery.notification_id };
-  const event = {
-    partner: "joe",
-    event_key: delivery.notification_id,
-    kind: "doc_skill_question",
-    title: "A test question",
-    open_url: "/doc-chats",
-  };
   const store = {
     query: async () => {
       dueAt = now;
@@ -209,8 +203,11 @@ test("committed admission starts a drain in waitUntil and alarms honor the store
   assert.deepEqual(
     await deliverDocSkillPush(
       store,
-      event,
-      { ...env, WEB_PUSH_OUTBOX: { getByName: () => ({ fetch: (request: Request) => sender.fetch(request) }) } },
+      docEvent,
+      {
+        ...senderConfig,
+        WEB_PUSH_OUTBOX: { getByName: () => ({ fetch: (request: Request) => sender.fetch(request) }) },
+      },
       {
         waitUntil: (work: Promise<unknown>) => {
           pending.push(work);
@@ -230,14 +227,14 @@ test("committed admission starts a drain in waitUntil and alarms honor the store
   assert.equal(alarm.time, now + 60000);
 
   now += 60000;
-  await new WebPushOutbox(state, env, () =>
+  await new WebPushOutbox(state, senderConfig, () =>
     drainPushOutbox(client, keys, async () => new Response(null, { status: 201 })),
   ).alarm();
   assert.deepEqual(outcomes, ["retry", "provider_accepted"]);
   assert.equal(alarm.time, null);
 });
 
-test("the first watch tick hands existing rows to alarms even if PostgreSQL is unavailable", async (t) => {
+test("a safety tick schedules recovery when PostgreSQL is unavailable", async (t) => {
   t.mock.method(console, "error", () => {});
   let now = 1_800_000_000_000;
   t.mock.method(Date, "now", () => now);
@@ -251,10 +248,8 @@ test("the first watch tick hands existing rows to alarms even if PostgreSQL is u
     if (calls === 2) return now + 120000;
     return null;
   };
-  await new WebPushOutbox(ctx, env, drain).fetch(outboxRequest("bootstrap"));
+  await new WebPushOutbox(ctx, env, drain).fetch(outboxRequest("reconcile"));
   assert.equal(storage.time, now + 60000);
-  await new WebPushOutbox(ctx, env, drain).fetch(outboxRequest("bootstrap"));
-  assert.equal(calls, 1);
 
   now += 60000;
   await new WebPushOutbox(ctx, env, drain).alarm();
@@ -263,6 +258,78 @@ test("the first watch tick hands existing rows to alarms even if PostgreSQL is u
   await new WebPushOutbox(ctx, env, drain).alarm();
   assert.equal(calls, 3);
   assert.equal(storage.time, null);
+});
+
+test("the five-minute tick drains a committed push after the immediate wake fails", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const storage = alarmStorage();
+  const ctx = { storage };
+  let queued = false;
+  let sends = 0;
+  const drain = async () => {
+    if (queued) {
+      queued = false;
+      sends++;
+    }
+    return null;
+  };
+  let rejectWake = false;
+  const env = {
+    ...senderConfig,
+    WEB_PUSH_OUTBOX: {
+      getByName: () => ({
+        async fetch(request: Request) {
+          if (rejectWake) {
+            rejectWake = false;
+            throw new Error("Durable Object request failed");
+          }
+          return new WebPushOutbox(ctx, senderConfig, drain).fetch(request);
+        },
+      }),
+    },
+  };
+  const background: Promise<void>[] = [];
+  const context = {
+    waitUntil: (work: Promise<void>) => {
+      background.push(work);
+    },
+  };
+  const tick = async () => {
+    wakePushOutbox(env, context, "reconcile");
+    await Promise.all(background.splice(0));
+  };
+
+  await tick();
+  assert.equal(storage.time, null);
+  rejectWake = true;
+  const admission = { ok: true as const, admitted: 1, notification_id: delivery.notification_id };
+  const result = await deliverDocSkillPush(
+    {
+      async query() {
+        queued = true;
+        return { rows: [{ result: admission }] };
+      },
+    },
+    docEvent,
+    env,
+    context,
+  );
+  await Promise.all(background.splice(0));
+  assert.deepEqual(result, admission);
+  assert.equal(log.mock.callCount(), 1);
+  assert.equal(queued, true);
+  assert.equal(sends, 0);
+  assert.equal(storage.time, null);
+
+  now += 300000;
+  await tick();
+  assert.equal(sends, 1);
+  assert.equal(storage.time, null);
+  now += 300000;
+  await tick();
+  assert.equal(sends, 1);
 });
 
 test("admission during a drain gets a follow-up even after an empty due-time read", async (t) => {

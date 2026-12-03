@@ -816,7 +816,7 @@ export default {
   scheduled(controller, env, context) {
     if (new Date(controller.scheduledTime).getUTCMinutes() % 5 === 0) {
       scheduledSubjectWatches(controller, env, context);
-      wakePushOutbox(env, context, "bootstrap");
+      wakePushOutbox(env, context, "reconcile");
     }
   },
   fetch: wrapWithCorrelation(withFailureRecording(routeRequest)),

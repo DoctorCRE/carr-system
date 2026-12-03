@@ -19,8 +19,6 @@ export type WakeContext = { waitUntil(promise: Promise<void>): void };
 type OutboxStorage = {
   setAlarm(time: number): Promise<void>;
   deleteAlarm(): Promise<void>;
-  get(key: string): Promise<unknown>;
-  put(key: string, value: unknown): Promise<void>;
 };
 const RECOVERY_MS = 60000;
 const NEXT_BATCH_MS = 1000;
@@ -109,7 +107,7 @@ async function runPushOutbox(env: Environment, correlation: string) {
   }
 }
 
-export function wakePushOutbox(env: WakeEnvironment, ctx: WakeContext, action: "wake" | "bootstrap" = "wake") {
+export function wakePushOutbox(env: WakeEnvironment, ctx: WakeContext, action: "wake" | "reconcile" = "wake") {
   if (!pushKeys(env)) return;
   ctx.waitUntil(
     (async () => {
@@ -138,14 +136,11 @@ export class WebPushOutbox {
 
   async fetch(request: Request) {
     const path = new URL(request.url).pathname;
-    if (request.method !== "POST" || (path !== "/wake" && path !== "/bootstrap")) {
+    if (request.method !== "POST" || (path !== "/wake" && path !== "/reconcile")) {
       return new Response(null, { status: 404 });
     }
-    if (path === "/wake") await this.wake();
-    else if ((await this.storage.get("bootstrapped")) !== true) {
-      await this.wake();
-      await this.storage.put("bootstrapped", true);
-    }
+    if (path === "/reconcile" && this.running) await this.running;
+    else await this.wake();
     return new Response(null, { status: 204 });
   }
 
