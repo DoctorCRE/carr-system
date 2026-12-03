@@ -510,9 +510,35 @@ class ScheduledRunTests(unittest.TestCase):
 
     def test_errexit_preserves_child_status_when_the_report_log_cannot_open(self):
         (self.root / "out/run-scheduled.log").mkdir(parents=True)
-        result = self.invoke(7, shell_options=("-e",))
-        self.assertEqual(result.returncode, 7)
-        self.assertIn("could not report test-service/launchd.run exit 7", result.stderr)
+        for service in ("outlook-intake", "test-service"):
+            with self.subTest(service=service):
+                result = self.invoke(7, shell_options=("-e",), service=service)
+                self.assertEqual(result.returncode, 7)
+                self.assertIn("could not open report log", result.stderr)
+                if service == "outlook-intake":
+                    self.assertNotIn("child-err", result.stderr)
+                self.assertIn((service, "launchd.run", "failed"), [row[:3] for row in self.rows()])
+                alerts = [json.loads(line)["finding"] for line in self.inbox.read_text().splitlines()]
+                self.assertIn((service, 7), [(alert["subject"], alert["exit_code"]) for alert in alerts])
+
+    def test_errexit_spools_generic_failure_for_non_utf8_receipt(self):
+        for service in ("outlook-intake", "outlook-triage"):
+            with self.subTest(service=service):
+                output = b"\xff\n" + service.encode() + b"-receipt \xff\nemail-router-receipt \xff\n"
+                command = f"import sys; sys.stdout.buffer.write({output!r}); sys.exit(7)"
+                result = subprocess.run(
+                    ["/bin/zsh", "-e", str(self.root / "bin/run-scheduled.sh"),
+                     service, "launchd.run", sys.executable, "-c", command],
+                    cwd=self.root, env=self.env, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 7, result.stderr)
+                self.assertEqual(result.stderr, b"")
+                self.assertEqual(result.stdout, b"" if service == "outlook-intake" else output)
+                row, = (row for row in self.rows() if row[0] == service)
+                self.assertEqual(row[:3], (service, "launchd.run", "failed"))
+                args = json.loads(row[3])
+                self.assertEqual(args[args.index("--exit-code") + 1], "7")
+                self.assertEqual(args[args.index("--detail") + 1], "launchd.run exited 7")
+                self.assertEqual(args[args.index("--failure-class") + 1], "exit_7")
 
     def test_reporter_error_is_visible_and_preserves_the_child_exit(self):
         self.inbox.parent.parent.mkdir()

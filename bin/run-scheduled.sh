@@ -33,12 +33,20 @@ LOG="$REPO/out/run-scheduled.log"
 PY="$REPO/.venv/bin/python"
 [ -x "$PY" ] || PY=python3
 
+mkdir -p "$REPO/out" 2>/dev/null || :
+if ! exec {report_fd}>> "$LOG"; then
+  print -ru2 -- "run-scheduled: could not open report log $LOG"
+  # Intake diagnostics can contain private data.
+  exec {report_fd}> /dev/null
+fi
+
 receipt_file=""
 degraded_repeat=0
 if [[ "$SERVICE" = outlook-(intake|triage|outbox) ]]; then
-  mkdir -p "$REPO/out" 2>/dev/null || :
   receipt_file="$(mktemp "$REPO/out/outlook-intake-receipt.XXXXXX")" || receipt_file=""
-  trap 'rm -f "$receipt_file"' EXIT
+  if [ -n "$receipt_file" ]; then
+    trap 'rm -f "$receipt_file" || :' EXIT
+  fi
 fi
 
 STARTED="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -46,20 +54,19 @@ STARTED="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 rc=0
 if [ -n "$receipt_file" ]; then
   if [ "$SERVICE" = "outlook-intake" ]; then
-    "$@" > "$receipt_file" 2>> "$LOG" || rc=$?
+    "$@" > "$receipt_file" 2>&$report_fd {report_fd}>&- || rc=$?
   else
-    "$@" > "$receipt_file" || rc=$?
+    "$@" > "$receipt_file" {report_fd}>&- || rc=$?
   fi
 else
-  "$@" || rc=$?
+  "$@" {report_fd}>&- || rc=$?
 fi
 
 ENDED="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
-mkdir -p "$REPO/out" 2>/dev/null || :
 if ! "$PY" "$REPO/tools/job-watchdog.py" scheduled-exit \
-    --service "$SERVICE" --run-key "$RUN_KEY" --exit-code "$rc" >> "$LOG" 2>&1; then
-  print -ru2 -- "run-scheduled: could not report $SERVICE/$RUN_KEY exit $rc (see $LOG)"
+    --service "$SERVICE" --run-key "$RUN_KEY" --exit-code "$rc" >&$report_fd 2>&1; then
+  print -ru2 -- "run-scheduled: could not report $SERVICE/$RUN_KEY exit $rc"
 fi
 
 case $rc in
@@ -77,7 +84,7 @@ esac
 
 detail="$RUN_KEY exited $rc"
 if [ -n "$receipt_file" ]; then
-  [ "$SERVICE" = "outlook-intake" ] || cat "$receipt_file"
+  [ "$SERVICE" = "outlook-intake" ] || cat "$receipt_file" || :
   receipt="$("$PY" - "$receipt_file" "$state" "$SERVICE" <<'PY_RECEIPT'
 import json
 import re
@@ -103,16 +110,16 @@ if sys.argv[3] == "outlook-triage":
     reasons |= frozenset("snapshot_unavailable capability_not_verified executor_unavailable "
                          "reconciliation_required snapshot_invalid snapshot_stale "
                          "snapshot_producer_unavailable".split())
-prefix = sys.argv[3] + "-receipt "
+prefix = (sys.argv[3] + "-receipt ").encode("ascii")
 # Count keys are code-built names; values carry the meaning. A snake_case name with a
 # bounded non-negative integer value cannot carry mail content, so no key list drifts.
 count_key = re.compile(r"[a-z][a-z0-9_]{0,63}")
 receipt = None
-with open(sys.argv[1]) as output:
+with open(sys.argv[1], "rb") as output:
     for line in output:
         if line.startswith(prefix):
             try:
-                receipt = json.loads(line[len(prefix):])
+                receipt = json.loads(line[len(prefix):].decode("utf-8"))
             except ValueError:
                 receipt = None
 # Counts are {"run": {...}, "backlog": {...}}; a flat dict from an older runtime is still read.
@@ -167,7 +174,7 @@ if (isinstance(receipt, dict) and isinstance(counts, dict)
     print(json.dumps(safe, sort_keys=True))
     print(receipt["reason"])
 PY_RECEIPT
-)"
+)" || receipt=""
   if [ -n "$receipt" ]; then
     detail="${receipt%%$'\n'*}"
     if [[ "$SERVICE" != outlook-outbox && ( "$state" = failed || "$state" = timed_out ) ]]; then
@@ -176,9 +183,9 @@ PY_RECEIPT
     if [ "$state" = succeeded ] && [[ "$detail" == *'"state": "degraded"'* ]]; then
       degraded_repeat=1
     fi
-    print -r -- "$SERVICE-receipt $detail"
+    print -r -- "$SERVICE-receipt $detail" || :
   fi
-  "$PY" - "$receipt_file" <<'PY_ROUTER_RECEIPT'
+  "$PY" - "$receipt_file" <<'PY_ROUTER_RECEIPT' || :
 import json
 import sys
 import re
@@ -193,12 +200,13 @@ refusal_codes = frozenset("email_deal_evidence_not_found email_deal_phase_not_el
     "email_proposal_not_found email_proposal_not_pending email_proposal_quote_invalid "
     "email_proposal_reason_required email_proposal_source_missing email_proposal_stale "
     "email_thread_ambiguous".split())
+prefix = b"email-router-receipt "
 receipt = None
-with open(sys.argv[1]) as output:
+with open(sys.argv[1], "rb") as output:
     for line in output:
-        if line.startswith("email-router-receipt "):
+        if line.startswith(prefix):
             try:
-                receipt = json.loads(line[len("email-router-receipt "):])
+                receipt = json.loads(line[len(prefix):].decode("utf-8"))
             except ValueError:
                 receipt = None
 if (isinstance(receipt, dict) and receipt.get("state") in ("succeeded", "failed", "skipped")
@@ -220,7 +228,6 @@ if (isinstance(receipt, dict) and receipt.get("state") in ("succeeded", "failed"
             safe["model_failed_types"] = types
     print("email-router-receipt " + json.dumps(safe, sort_keys=True))
 PY_ROUTER_RECEIPT
-  rm -f "$receipt_file"
 fi
 
 corr=()
@@ -248,7 +255,7 @@ if [ "$should_record" -eq 1 ]; then
     --source-kind wrapper --source-ref bin/run-scheduled.sh \
     --detail "$detail" "${fclass[@]}" "${corr[@]}"
   recorder_exit=0
-  "${argv[@]}" >> "$LOG" 2>&1 || recorder_exit=$?
+  "${argv[@]}" >&$report_fd 2>&1 || recorder_exit=$?
   record_action=recorded
   if [ "$recorder_exit" -eq 0 ] && [ "$state" = "succeeded" ] && [ "${HEARTBEAT_INTERVAL:-0}" -gt 0 ] 2>/dev/null; then
     mkdir -p "$STATE_DIR" 2>/dev/null
@@ -264,6 +271,6 @@ if [ "$state" != "succeeded" ] && [ "${HEARTBEAT_INTERVAL:-0}" -gt 0 ] 2>/dev/nu
   rm -f "$STATE_FILE" 2>/dev/null
 fi
 
-print -r -- "$(date -u '+%Y-%m-%dT%H:%M:%SZ') run-scheduled key=$RUN_KEY service=$SERVICE child_exit=$rc state=$state record_action=$record_action recorder_exit=$recorder_exit argv=${argv[*]}" >> "$LOG" || :
+print -r -- "$(date -u '+%Y-%m-%dT%H:%M:%SZ') run-scheduled key=$RUN_KEY service=$SERVICE child_exit=$rc state=$state record_action=$record_action recorder_exit=$recorder_exit argv=${argv[*]}" >&$report_fd || :
 
 exit $rc
