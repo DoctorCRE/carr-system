@@ -367,8 +367,12 @@ int close(int fd) {
             'from lib.outlook_intake import main; raise SystemExit(main())'])
 
         outbox = self.copy('--run-outbox', cwd=self.root)
-        self.assertEqual(outbox.returncode, 24)
-        self.assertEqual(outbox.stdout.decode().splitlines(), ['-m', 'lib.outlook_outbox_live'])
+        self.assertEqual(outbox.returncode, 23)
+        self.assertEqual(outbox.stdout.decode().splitlines(), ['outlook-outbox',
+            'outlook.outbox', str(python), '-m', 'lib.outlook_outbox'])
+        listener = self.copy('--listen-outbox', cwd=self.root)
+        self.assertEqual(listener.returncode, 24)
+        self.assertEqual(listener.stdout.decode().splitlines(), ['-m', 'lib.outlook_outbox_live'])
         self.assertNotEqual(self.copy('--run-outbox', '/tmp/command').returncode, 0)
 
     def test_runtime_refuses_a_settings_profile_that_differs_from_the_granted_binary(self):
@@ -804,13 +808,30 @@ else:
         result = self.install()
         plist = plistlib.loads(rendered.read_bytes())
         self.assertEqual(plist['WorkingDirectory'], str(self.repo))
-        self.assertIs(plist['KeepAlive'], True)
-        self.assertNotIn('StartCalendarInterval', plist)
+        self.assertNotIn('KeepAlive', plist)
+        self.assertEqual(plist['StartCalendarInterval'], [{'Minute': n} for n in range(60)])
         self.assertEqual(plist['ProgramArguments'], [str(self.helper), '--run-outbox'])
         self.assertEqual(self.helper.read_bytes(), before)
         self.assertEqual(stat.S_IMODE((self.repo / 'out/outlook-outbox-launchd.log').stat().st_mode), 0o600)
         self.assertIn('outbox worker rendered; it is NOT loaded', result.stdout)
         self.assertFalse((self.home / 'Library/LaunchAgents').exists())
+
+    def test_installer_renders_the_listener_for_an_engine_enabled_outbox(self):
+        values = json.loads(self.config.read_text())
+        values['services'].append('outbox')
+        values.update(engine_mail=True, engine_outbox=True, engine_credentials=str(self.home / 'engine.env'))
+        self.config.write_text(json.dumps(values))
+
+        client = self.repo / 'websockets/sync/client.py'
+        client.parent.mkdir(parents=True)
+        client.touch()
+        result = self.install(check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rendered = self.repo / 'out/com.carr.outlook-outbox.plist'
+        plist = plistlib.loads(rendered.read_bytes())
+        self.assertEqual(plist['ProgramArguments'], [str(self.helper), '--listen-outbox'])
+        self.assertIs(plist['KeepAlive'], True)
+        self.assertNotIn('StartCalendarInterval', plist)
 
     def git(self, checkout, *args):
         return subprocess.run(['git', '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test',

@@ -6,7 +6,7 @@
   <key>ProgramArguments</key>
   <array>
     <string>{{COPY_HELPER}}</string>
-    <string>--run-outbox</string>
+    <string>--listen-outbox</string>
   </array>
   <key>WorkingDirectory</key><string>{{REPO}}</string>
   <key>Umask</key><integer>63</integer>

@@ -156,7 +156,7 @@
           "environment": "production",
           "deploy_mechanism": "ops/launchd/com.carr.outlook-outbox.plist",
           "runs_on": "primary",
-          "notes": "Opt-in outbox service on each partner's own Mac. A launchd listener sweeps on startup, reconnect and Engine reply approvals. Requires engine_outbox enabled and the outlook-outbox Engine job registered. Identity, partner_cc and paths come from ~/.config/carr/outlook.json. Shares the existing send lock, daily cap, duplicate latch and Sent Items confirmation. Rendered by bin/install-outlook-intake.sh without loading. Logs contain counts only."
+          "notes": "Opt-in outbox service on each partner's own Mac. With engine_outbox enabled, the outlook-outbox Engine job must be registered. The listener sweeps on startup, reconnect and Engine reply approvals, with a 15-minute idle safety sweep. With engine_outbox disabled, launchd sweeps every minute. Identity, partner_cc and paths come from ~/.config/carr/outlook.json. Shares the existing send lock, daily cap, duplicate latch and Sent Items confirmation. Rendered by bin/install-outlook-intake.sh without loading. Logs contain counts only."
         }
       ]
     },

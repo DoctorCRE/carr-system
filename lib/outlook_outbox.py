@@ -684,6 +684,8 @@ def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door |
         cursor_path = root / book.cursor_file
         cursor = json.loads(cursor_path.read_text()) if cursor_path.exists() else {}
         late, after = book.unconfirmed(cursor)
+        if after:
+            counts['deferred'] += 1
         for row in late:
             try:
                 draft = SubmittedDraft.parse(row, settings, reconciliation=True)
@@ -691,6 +693,9 @@ def run(settings: OutlookSettings, ports: send.Ports, engine: engine_mail.Door |
                     continue
                 result = send.reconcile_submitted(draft, ports=ports)
                 if result.state is not send.State.DONE:
+                    if result.reason in ('another_write_running', 'sent_time_unavailable',
+                                         'previous_attempt_unconfirmed', f'unconfirmed_after_{send.DUPLICATE_WINDOW}'):
+                        counts['deferred'] += 1
                     continue
                 receipt = draft.receipt(result)
                 path = _receipt_path(ports.out, draft.key)

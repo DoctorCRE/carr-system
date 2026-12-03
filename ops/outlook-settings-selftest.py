@@ -3,6 +3,7 @@
 import json
 import importlib.util
 from contextlib import redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from unittest.mock import patch, MagicMock
 import os
@@ -90,9 +91,14 @@ class SettingsTest(unittest.TestCase):
         settings.require_service('outbox')
         self.assertEqual(settings.partner_cc, 'partner@example.test')
         rendered = plistlib.loads(settings.render_plist(ROOT / 'ops/launchd/com.carr.outlook-outbox.plist'))
-        self.assertIs(rendered['KeepAlive'], True)
-        self.assertNotIn('StartCalendarInterval', rendered)
+        self.assertNotIn('KeepAlive', rendered)
+        self.assertEqual(rendered['StartCalendarInterval'], [{'Minute': n} for n in range(60)])
         self.assertEqual(rendered['ProgramArguments'], [str(settings.copy_helper), '--run-outbox'])
+        live = replace(settings, engine_outbox=True)
+        live_plist = plistlib.loads(live.render_plist(ROOT / 'ops/launchd/com.carr.outlook-outbox.plist'))
+        self.assertIs(live_plist['KeepAlive'], True)
+        self.assertNotIn('StartCalendarInterval', live_plist)
+        self.assertEqual(live_plist['ProgramArguments'], [str(settings.copy_helper), '--listen-outbox'])
         self.assertEqual(rendered['WorkingDirectory'], str(self.repo))
         self.assertNotIn('{{', str(rendered))
 

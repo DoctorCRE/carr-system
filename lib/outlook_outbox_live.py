@@ -22,6 +22,7 @@ from lib.outlook_settings import load_settings
 HEARTBEAT = 30
 MAX_RECONNECT_DELAY = 60
 SWEEP_RETRY_DELAY = 60
+IDLE_RECONCILIATION_DELAY = 15 * 60
 
 
 class Socket(Protocol):
@@ -33,14 +34,16 @@ SocketDoor = Callable[[str | None], ContextManager[Socket]]
 
 
 def engine_socket(credentials: Path) -> SocketDoor:
-    url, headers = job_connection(credentials, 'outlook-outbox')
-    base = urlsplit(url)
-    if not base.hostname or base.username or base.password or base.query or base.fragment:
-        raise ValueError('invalid_engine_url')
-    # Keep the access token on the configured TLS endpoint.
-    live_url = base._replace(scheme='wss', path=base.path + '/jobs/live').geturl()
-
     def open_socket(after: str | None) -> ContextManager[Socket]:
+        try:
+            url, headers = job_connection(credentials, 'outlook-outbox')
+            base = urlsplit(url)
+            if not base.hostname or base.username or base.password or base.query or base.fragment:
+                raise ValueError('invalid_engine_url')
+        except ValueError as exc:
+            raise ConnectionError('invalid_engine_credentials') from exc
+        # Keep the access token on the configured TLS endpoint.
+        live_url = base._replace(scheme='wss', path=base.path + '/jobs/live').geturl()
         uri = live_url + ('?' + urlencode({'after': after}) if after else '')
         return connect(uri, additional_headers=headers, proxy=None, ping_interval=None,
                        close_timeout=1, max_size=8192)
@@ -108,12 +111,12 @@ def listen(open_socket: SocketDoor, request_sweep: Callable[[], None], *,
 
 
 def run_sweeps(sweep: Callable[[], int], requested: Event) -> None:
-    retry_delay = None
+    delay = None
     while True:
-        requested.wait(retry_delay)
+        requested.wait(delay)
         # A request during the sweep leaves the event set for one follow-up.
         requested.clear()
-        retry_delay = SWEEP_RETRY_DELAY if sweep() else None
+        delay = SWEEP_RETRY_DELAY if sweep() else IDLE_RECONCILIATION_DELAY
 
 
 def main() -> int:

@@ -272,7 +272,8 @@ class SendTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.out = Path(self.tmp.name) / 'out'
         self.home = Path(self.tmp.name) / 'home'
-        self.config = write_settings(self.home, ROOT, account=ACCOUNT, internal_domain='company.test')
+        self.repo = self.home.parent / 'repo'
+        self.config = write_settings(self.home, self.repo, account=ACCOUNT, internal_domain='company.test')
         self.enterContext(patch.object(send_mod, 'load_settings', lambda: load_settings(home=self.home)))
         self.enterContext(patch.object(ui, 'load_settings', lambda: load_settings(home=self.home)))
         self.enterContext(patch.object(ui, 'screen_locked', return_value=False))
@@ -410,7 +411,7 @@ class SendTests(unittest.TestCase):
         self.assertEqual(h.fake.press_count, 10)
 
     def test_daily_cap_uses_the_configured_local_date(self):
-        write_settings(self.home, ROOT, account=ACCOUNT, internal_domain='company.test', timezone='Asia/Tokyo')
+        write_settings(self.home, self.repo, account=ACCOUNT, internal_domain='company.test', timezone='Asia/Tokyo')
         h = Harness(self.out)
         h.clock.t = datetime(2030, 1, 2, 14, 59, tzinfo=timezone.utc).timestamp()
         for i in range(10):
@@ -519,13 +520,13 @@ class SendTests(unittest.TestCase):
         self.assertRegex(stdout.getvalue(), r'transport_TimeoutExpired_[0-9a-f]{12}')
 
     def test_configured_internal_domain_allows_one_external_recipient(self):
-        write_settings(self.home, ROOT, account=ACCOUNT, internal_domain='practice.test')
+        write_settings(self.home, self.repo, account=ACCOUNT, internal_domain='practice.test')
         result = Harness(self.out).send(to=['person-a@example.test', 'colleague@practice.test'])
         self.assertEqual(result.state, State.DONE)
 
     def test_account_comes_from_private_settings(self):
         self.assertEqual(send_mod.account(), ACCOUNT)
-        write_settings(self.home, ROOT, account='another@practice.test')
+        write_settings(self.home, self.repo, account='another@practice.test')
         self.assertEqual(send_mod.account(), 'another@practice.test')
         self.config.chmod(0o644)
         with self.assertRaises(ValueError) as refusal:
@@ -702,7 +703,7 @@ class SendTests(unittest.TestCase):
         self.assertEqual((result.state, result.logged), (State.DONE, ('record_not_matched',)))
 
     def test_default_adapter_provides_mailbox_and_record_ports(self):
-        ports = send_mod.default_ports(ROOT)
+        ports = send_mod.default_ports(self.repo)
         self.assertTrue(callable(ports.carr))
         self.assertTrue(callable(ports.mailbox.snapshot))
 
@@ -713,7 +714,7 @@ class SendTests(unittest.TestCase):
         self.assertEqual(ports.carr('find', {'query': 'fixture'}), {'ok': True})
         self.assertEqual(self.dialog.call_args.kwargs['env']['CARR_MCP_ENV'],
                          str((self.home / '.config/carr/mcp-tokens.env').resolve()))
-        self.assertEqual(self.dialog.call_args.kwargs['cwd'], ROOT)
+        self.assertEqual(self.dialog.call_args.kwargs['cwd'], self.repo)
 
     def test_legacy_draft_keeps_mailto_bytes_and_refuses_missing_settings_before_open(self):
         spec = importlib.util.spec_from_file_location('outlook_draft_fixture', ROOT / 'bin/outlook-draft.py')
@@ -1101,11 +1102,12 @@ finally:
         self.worker = outlook_outbox
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.home = Path(self.tmp) / 'home'
-        write_settings(self.home, ROOT, owner='joe', account=ACCOUNT,
+        self.repo = self.home.parent / 'repo'
+        write_settings(self.home, self.repo, owner='joe', account=ACCOUNT,
                        internal_domain='example.test', services=['outbox'],
                        partner_cc='partner@example.test',
                        send_state=str(Path(self.tmp) / 'send'))
-        self.settings = load_settings(self.home)
+        self.settings = replace(load_settings(self.home), repo=ROOT)
         self.enterContext(patch.object(send_mod, 'load_settings', lambda: self.settings))
         self.mailbox = FakeMailbox()
         self.sent = []
@@ -2133,6 +2135,37 @@ class EngineOutboxTests(unittest.TestCase):
         self.assertEqual(self.run_outbox(door)['sent'], 0)
         self.assertEqual(len(self.sent), 1)
 
+    def test_failed_uncertain_send_requests_followup_until_late_sent_evidence_arrives(self):
+        door = self.door()
+        settings = replace(self.settings, engine_outbox=True, engine_credentials=Path('/fixture/engine.env'))
+        self.ports.mailbox = FakeMailbox()
+        with patch.object(self.worker, 'load_settings', return_value=settings), \
+             patch.object(self.worker.engine_mail, 'connect', return_value=door), \
+             patch.object(send_mod, 'default_ports', return_value=self.ports), \
+             patch.object(self.worker, 'receipt_line', return_value=''), redirect_stdout(StringIO()):
+            self.assertEqual(self.worker.main(), 1)
+            self.clock.t += send_mod.DUPLICATE_WINDOW + 1
+            self.assertEqual(self.worker.main(), 1)
+            self.assertEqual(door.drafts[self.draft['proposal_id']]['status'], 'failed')
+            self.assertEqual(self.worker.main(), 78)
+            self.ports.mailbox = self.mailbox
+            self.assertEqual(self.worker.main(), 0)
+        self.assertEqual(door.drafts[self.draft['proposal_id']]['status'], 'sent')
+        self.assertEqual(len(self.sent), 1)
+
+    def test_unconfirmed_pages_resume_without_retrying_rows_missing_local_evidence(self):
+        door = self.door()
+        first = next(iter(door.drafts.values()))
+        first.update(status='failed', reason=f'unconfirmed_after_{send_mod.DUPLICATE_WINDOW}')
+        other = dict(first, draft_id='22222222-2222-4222-8222-222222222222')
+        door.drafts[other['draft_id']] = other
+        door.page_size = 1
+
+        self.assertEqual(self.run_outbox(door)['deferred'], 1)
+        self.assertEqual(self.run_outbox(door)['deferred'], 0)
+        self.assertEqual(door.deliveries(), [])
+        self.assertEqual(self.sent, [])
+
     def test_body_check_is_counted_because_door_22_takes_no_reason_on_sent(self):
         counts = self.run_outbox(self.door())
         self.assertEqual(counts['sent_body_unverified'], 1)
@@ -2312,7 +2345,7 @@ class EngineOutboxTests(unittest.TestCase):
 
     def test_settings_switch_needs_engine_mail(self):
         def settings(**values):
-            write_settings(self.home, ROOT, owner='joe', account=ACCOUNT, internal_domain='example.test',
+            write_settings(self.home, self.repo, owner='joe', account=ACCOUNT, internal_domain='example.test',
                            services=['outbox'], partner_cc='partner@example.test', **values)
             return load_settings(self.home)
         with self.assertRaisesRegex(ValueError, 'engine_outbox.*requires engine_mail'):
@@ -2329,6 +2362,7 @@ class AttachmentTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.home, self.root = self.tmp / 'home', self.tmp / 'deals'
+        self.repo = self.tmp / 'repo'
         (self.root / 'deal-001').mkdir(parents=True)
         self.file = self.root / 'deal-001' / 'packet-001.pdf'
         self.file.write_bytes(b'%PDF-synthetic')
@@ -2344,7 +2378,7 @@ class AttachmentTests(unittest.TestCase):
                            script_send=self.script_send)
 
     def settings_for(self, **overrides):
-        write_settings(self.home, ROOT, account=ACCOUNT, internal_domain='example.test',
+        write_settings(self.home, self.repo, account=ACCOUNT, internal_domain='example.test',
                        partner_cc='partner@example.test', **overrides)
         self.settings = load_settings(self.home)
         self.enterContext(patch.object(send_mod, 'load_settings', lambda: self.settings))
@@ -2501,7 +2535,7 @@ class AttachmentTests(unittest.TestCase):
         for overrides in (dict(attachment_root='deals'), dict(attachment_root=str(self.root) + '/../x'),
                           dict(attachment_max_bytes=0), dict(attachment_max_bytes='10')):
             with self.subTest(overrides=overrides):
-                write_settings(self.home, ROOT, **overrides)
+                write_settings(self.home, self.repo, **overrides)
                 with self.assertRaises(ValueError):
                     load_settings(self.home)
 

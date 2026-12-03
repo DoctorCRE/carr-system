@@ -12,6 +12,8 @@ import subprocess
 import sys
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from lib.launchd_calendar import calendar_for_interval
+
 
 class SettingsError(ValueError):
     pass
@@ -79,6 +81,11 @@ class OutlookSettings:
             return value
 
         plist = plistlib.loads(source if isinstance(source, bytes) else source.read_bytes())
+        label = plist.get('Label')
+        if label == 'com.carr.outlook-outbox' and not self.engine_outbox and plist.get('KeepAlive') is True:
+            plist.pop('KeepAlive')
+            plist['ProgramArguments'][-1] = '--run-outbox'
+            plist['StartCalendarInterval'], _ = calendar_for_interval(60, label)
         return plistlib.dumps(replace(plist), sort_keys=False)
 
     def require_repo(self, repo: Path) -> None:

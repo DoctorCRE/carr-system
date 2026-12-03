@@ -150,12 +150,38 @@ class ListenerTests(unittest.TestCase):
             self.live.run_sweeps(sweep, requested)
         self.assertEqual(runs, [1, 2])
 
-    def test_only_unsuccessful_sweeps_get_a_retry_timer(self):
+    def test_failed_and_deferred_sweeps_use_a_shorter_retry_than_idle(self):
         requested = self.live.Event()
         with patch.object(requested, 'wait', side_effect=[True, False, False, StopListening]) as wait, \
              self.assertRaises(StopListening):
             self.live.run_sweeps(iter([78, 1, 0]).__next__, requested)
-        self.assertEqual([call.args for call in wait.call_args_list], [(None,), (60,), (60,), (None,)])
+        self.assertEqual([call.args for call in wait.call_args_list], [(None,), (60,), (60,), (900,)])
+
+    def test_idle_worker_recovers_an_approval_without_a_socket_notice(self):
+        requested = self.live.Event()
+        requested.set()
+        approvals = []
+        delivered = []
+        clock = FakeClock()
+
+        def wait(timeout):
+            if requested.is_set():
+                return True
+            if delivered:
+                raise StopListening
+            self.assertEqual(timeout, 900)
+            clock.pause(timeout)
+            approvals.append('committed-without-notice')
+            return False
+
+        def sweep():
+            delivered.extend(approvals)
+            return 0
+
+        with patch.object(requested, 'wait', side_effect=wait), self.assertRaises(StopListening):
+            self.live.run_sweeps(sweep, requested)
+        self.assertEqual(delivered, ['committed-without-notice'])
+        self.assertEqual(clock.now, 900)
 
     def test_entry_point_runs_existing_sweep_through_receipt_wrapper(self):
         settings = Mock(engine_outbox=True, engine_credentials=Path('/fixture/engine.env'))
@@ -198,6 +224,45 @@ class ListenerTests(unittest.TestCase):
             self.assertEqual(headers['CF-Access-Client-Secret'], 'fixture-secret')
             self.assertNotIn('Engine-For-User', headers)
 
+    def test_reconnect_reads_rotated_credentials_after_an_invalid_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            credentials = Path(directory) / 'engine.env'
+
+            def token(client):
+                credentials.write_text('ENGINE_URL=https://engine.example.test/\n'
+                                       f'ENGINE_ACCESS_CLIENT_ID={client}\n'
+                                       'ENGINE_ACCESS_CLIENT_SECRET=fixture-value\n')
+                credentials.chmod(0o600)
+
+            token('first')
+            open_socket = self.live.engine_socket(credentials)
+            clock = FakeClock()
+            attempts = []
+
+            @contextmanager
+            def upgrade(uri, *, additional_headers, **options):
+                attempts.append((uri, additional_headers['CF-Access-Client-Id']))
+                if len(attempts) == 1:
+                    yield FakeSocket(clock, [head('hello', 42), OSError()])
+                else:
+                    raise StopListening
+
+            def rotate(delay):
+                clock.pause(delay)
+                if len(clock.delays) == 1:
+                    credentials.write_text('incomplete credentials\n')
+                else:
+                    token('second')
+
+            with patch.object(self.live, 'connect', upgrade), self.assertRaises(StopListening):
+                self.live.listen(open_socket, lambda: None, now=lambda: clock.now,
+                                 pause=rotate, jitter=lambda low, high: high)
+            self.assertEqual(attempts, [
+                ('wss://engine.example.test/jobs/live', 'first'),
+                ('wss://engine.example.test/jobs/live?after=first%3A42', 'second'),
+            ])
+            self.assertEqual(clock.delays, [1, 2])
+
 
 class PlistTests(unittest.TestCase):
     def test_launchd_keeps_the_helper_running_without_a_periodic_schedule(self):
@@ -205,7 +270,7 @@ class PlistTests(unittest.TestCase):
         self.assertIs(plist['KeepAlive'], True)
         self.assertNotIn('StartInterval', plist)
         self.assertNotIn('StartCalendarInterval', plist)
-        self.assertEqual(plist['ProgramArguments'], ['{{COPY_HELPER}}', '--run-outbox'])
+        self.assertEqual(plist['ProgramArguments'], ['{{COPY_HELPER}}', '--listen-outbox'])
 
 
 if __name__ == '__main__':
